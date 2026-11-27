@@ -9,7 +9,6 @@
 #include <IO/BoundedReadBuffer.h>
 #include <IO/ReadBufferFromFile.h>
 #include <IO/ReadBufferFromFileDecorator.h>
-#include <fcntl.h>
 #include <IO/ReadBufferFromS3.h>
 #include <Common/Scheduler/CurrentCPULease.h>
 #include <IO/IReadBufferMetadataProvider.h>
@@ -72,29 +71,26 @@ namespace
         offset, end_offset, key);
 }
 
-#if defined(POSIX_FADV_DONTNEED) || defined(OS_DARWIN)
-/// The fd of the innermost descriptor-based reader, or -1 for non-fd buffers
-/// (object storage), where page-cache hygiene does not apply.
+#if defined(POSIX_FADV_DONTNEED)
+/// The fd of the innermost descriptor-based reader, or -1 for non-fd buffers (object storage).
 int getLocalFD(const ReadBufferFromFileBase * buf)
 {
     while (buf)
     {
         if (const auto * fd_buf = dynamic_cast<const ReadBufferFromFileDescriptor *>(buf))
             return fd_buf->getFD();
-        if (const auto * decorator = dynamic_cast<const ReadBufferFromFileDecorator *>(buf))
-        {
-            buf = dynamic_cast<const ReadBufferFromFileBase *>(&decorator->getWrappedReadBuffer());
-            continue;
-        }
-        break;
+        const auto * decorator = dynamic_cast<const ReadBufferFromFileDecorator *>(buf);
+        if (!decorator)
+            break;
+        buf = dynamic_cast<const ReadBufferFromFileBase *>(&decorator->getWrappedReadBuffer());
     }
     return -1;
 }
 #endif
 
-/// Best-effort: drop the source file's page-cache pages for [offset, offset + size).
-/// On a cache disk these bytes are (being) duplicated into the filesystem cache,
-/// so keeping the source's pages in RAM as well double-caches the same data.
+/// Drop the source file's page-cache pages for [offset, offset + size): these bytes are (being)
+/// copied into the filesystem cache, so keeping them in RAM for the source too double-caches them.
+/// They are clean (just read), so the kernel drops them immediately. Best-effort, Linux only.
 void dropSourcePageCache(
     [[maybe_unused]] const ReadBufferFromFileBase * buf,
     [[maybe_unused]] size_t offset,
@@ -102,19 +98,8 @@ void dropSourcePageCache(
 {
 #if defined(POSIX_FADV_DONTNEED)
     const int fd = getLocalFD(buf);
-    if (fd < 0)
-        return;
-
-    constexpr size_t page_size = 4096;
-    const off_t aligned_begin = static_cast<off_t>(offset / page_size * page_size);
-    const off_t aligned_end = static_cast<off_t>((offset + size + page_size - 1) / page_size * page_size);
-    ::posix_fadvise(fd, aligned_begin, aligned_end - aligned_begin, POSIX_FADV_DONTNEED);
-#elif defined(OS_DARWIN)
-    /// macOS has no range-based drop: `F_NOCACHE` makes this descriptor's further I/O bypass the
-    /// unified buffer cache, which is the closest equivalent for a reader that is walking forward.
-    const int fd = getLocalFD(buf);
     if (fd >= 0)
-        ::fcntl(fd, F_NOCACHE, 1);
+        ::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(size), POSIX_FADV_DONTNEED);
 #endif
 }
 
@@ -2114,62 +2099,13 @@ size_t CachedOnDiskReadBufferFromFile::readBigAt(
     return read_bytes;
 }
 
-void CachedOnDiskReadBufferFromFile::resetKeepingCacheFileReader()
-{
-    /// A reader opened by `prefetch` must survive the `seek`/`setReadUntilPosition` that follows it, otherwise
-    /// the file is opened twice per stream. This is safe: `getCacheReadBuffer` reuses the reader only when its
-    /// file name matches the segment's current path, and its caller seeks it to the read offset.
-    auto cache_file_reader = std::move(info.cache_file_reader);
-    info.reset();
-    info.cache_file_reader = std::move(cache_file_reader);
-}
-
 void CachedOnDiskReadBufferFromFile::prefetch(Priority priority)
 {
-    /// A read is in progress: advise on the buffer that will serve the next bytes
-    /// (the NVMe cache segment file on a cache hit, the source file on a miss).
+    /// Advise on the buffer that will serve the next bytes: the cache segment file on a hit,
+    /// the source file on a miss. Before the first read after a seek there is no such buffer
+    /// yet, and the upcoming synchronous read faults the bytes in anyway.
     if (state && state->buf)
-    {
         state->buf->prefetch(priority);
-        return;
-    }
-
-    if (info.cache_file_reader)
-    {
-        info.cache_file_reader->prefetch(priority);
-        return;
-    }
-
-    /// Typical case: prefetch after a seek, before the first read (e.g. MergeTree wide
-    /// reader prefetching all column streams at the first mark of a range). No read state
-    /// exists yet, so resolve the file segment covering the current offset read-only:
-    /// `FileCache::get` never creates segments and we never become a downloader here.
-    if (file_offset_of_buffer_end >= info.read_until_position)
-        return;
-
-    auto holder = cache->get(
-        info.cache_key,
-        file_offset_of_buffer_end,
-        /* size */ 1,
-        /* file_segments_limit */ 1,
-        origin.user_id);
-
-    if (!holder || holder->empty())
-        return;
-
-    auto & file_segment = holder->front();
-
-    /// Advise only if the bytes at the current offset are already on the cache disk;
-    /// for a still-downloading prefix the upcoming read will fault them in anyway.
-    if (!canStartFromCache(file_offset_of_buffer_end, file_segment))
-        return;
-
-    auto buf = getCacheReadBuffer(file_segment, info);
-    if (!buf)
-        return;
-
-    buf->seek(file_offset_of_buffer_end - file_segment.range().left, SEEK_SET);
-    buf->prefetch(priority);
 }
 
 off_t CachedOnDiskReadBufferFromFile::seek(off_t offset, int whence)
@@ -2218,7 +2154,7 @@ off_t CachedOnDiskReadBufferFromFile::seek(off_t offset, int whence)
     resetWorkingBuffer();
     first_offset = file_offset_of_buffer_end = new_pos;
 
-    resetKeepingCacheFileReader();
+    info.reset();
     info.reserve_ahead.reset();
     state.reset();
     initialized = false;
@@ -2255,7 +2191,7 @@ void CachedOnDiskReadBufferFromFile::setReadUntilPosition(size_t position)
     file_offset_of_buffer_end = getPosition();
     resetWorkingBuffer();
 
-    resetKeepingCacheFileReader();
+    info.reset();
     state.reset();
     initialized = false;
 

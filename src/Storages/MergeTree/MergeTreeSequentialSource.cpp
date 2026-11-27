@@ -183,6 +183,9 @@ MergeTreeSequentialSource::MergeTreeSequentialSource(
     /// It does not make sense to use pthread_threadpool for background merges/mutations
     /// And also to preserve backward compatibility
     read_settings.local_fs_settings.method = LocalFSReadMethod::pread;
+    /// Merges read every stream sequentially, which kernel readahead already covers: a `POSIX_FADV_WILLNEED`
+    /// per stream on each read call only adds a blocking syscall on the merge thread.
+    read_settings.local_fs_settings.prefetch = false;
     if (read_with_direct_io)
         read_settings.local_fs_settings.direct_io_threshold = 1;
 

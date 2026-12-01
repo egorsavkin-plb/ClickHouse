@@ -35,6 +35,13 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
 }
 
+namespace
+{
+/// Eviction reservations are grouped by queue ID, so live queues must have distinct IDs.
+/// Time-based seeds can repeat when the same thread constructs two queues in one clock tick.
+std::atomic<size_t> next_queue_id{0};
+}
+
 void LRUFileCachePriority::State::add(uint64_t size_, uint64_t elements_, const CacheStateGuard::Lock &)
 {
     chassert(size_ || elements_);
@@ -85,7 +92,7 @@ LRUFileCachePriority::LRUFileCachePriority(
     , reserve_eviction_pos(queue.end())
     , background_eviction_pos(queue.end())
     , promotion_eviction_pos(queue.end())
-    , queue_id(randomSeed())
+    , queue_id(next_queue_id.fetch_add(1, std::memory_order_relaxed))
 {
     if (state_)
         state = state_;

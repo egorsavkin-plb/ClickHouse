@@ -46,6 +46,8 @@ public:
 
     void prefetch(Priority priority) override;
 
+    void enableReadAheadOnCacheMiss() { read_ahead_on_cache_miss = true; }
+
     void setReadUntilPosition(size_t position) override; /// [..., position).
 
     void setReadUntilEnd() override { setReadUntilPosition(getFileSize()); }
@@ -86,6 +88,7 @@ private:
     /// If nonzero then working_buffer is empty.
     /// If a prefetch is in flight, the prefetch task has been instructed to ignore this many bytes.
     size_t bytes_to_ignore = 0;
+    bool read_ahead_on_cache_miss = false;
 
     Memory<> prefetch_buffer;
     /// mutable: a pending prefetch may be consumed from the const readBigAt().
@@ -120,6 +123,7 @@ private:
     mutable LastPrefetchInfo last_prefetch_info;
 
     bool nextImpl() override;
+    bool nextImpl(bool continue_prefetch);
 
     void finalize();
 

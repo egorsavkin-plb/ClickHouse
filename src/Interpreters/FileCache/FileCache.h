@@ -11,6 +11,7 @@
 
 #include <Common/callOnce.h>
 #include <Common/ThreadPool_fwd.h>
+#include <Common/Throttler.h>
 #include <Common/StatusFile.h>
 #include <Interpreters/FileCache/FileCache_fwd.h>
 #include <Interpreters/FileCache/FileSegment.h>
@@ -167,13 +168,15 @@ public:
      * from cache (not owned by cache), and as a result will never change it's state and will be destructed
      * with the destruction of the holder, while in getOrSet() EMPTY file segments can eventually change
      * it's state (and become DOWNLOADED).
+     * With downloaded_only, incomplete segments are treated as holes without taking a reference to them.
      */
     FileSegmentsHolderPtr get(
         const Key & key,
         size_t offset,
         size_t size,
         size_t file_segments_limit,
-        const UserID & user_id);
+        const UserID & user_id,
+        bool downloaded_only = false);
 
     /// Cache-only / must-exist lookup: returns existing segments covering [offset, offset + size)
     /// contiguously with a sufficient downloaded prefix, otherwise an EMPTY holder. Never fills holes,
@@ -198,6 +201,10 @@ public:
         size_t size,
         const CreateFileSegmentSettings & settings,
         const OriginInfo & origin);
+
+    void enqueueDeferredLocalDownload(
+        const Key & key, const OriginInfo & origin, const String & source_path,
+        const String & source_version, size_t file_size, size_t offset, size_t size, size_t reserve_timeout_ms);
 
     /// Remove file segment by `key` and `offset`. Throws if file segment does not exist.
     void removeFileSegment(const Key & key, size_t offset, const UserID & user_id);
@@ -291,6 +298,7 @@ private:
     const size_t boundary_alignment;
     std::atomic<size_t> reserve_granularity;
     std::atomic<size_t> background_download_max_file_segment_size;
+    Throttler deferred_local_download_throttler;
     UInt64 load_metadata_threads;
     const bool load_metadata_asynchronously;
     std::atomic<bool> stop_loading_metadata = false;
@@ -407,7 +415,8 @@ private:
         const LockedKey & locked_key,
         const FileSegment::Range & range,
         size_t file_segments_limit,
-        bool ignore_bypass_threshold = false) const;
+        bool ignore_bypass_threshold = false,
+        bool downloaded_only = false) const;
 
     /// Split range into subranges by max_size,
     /// each subrange size must be less or equal to max_size.

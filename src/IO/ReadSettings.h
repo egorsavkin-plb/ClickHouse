@@ -128,6 +128,9 @@ struct FilesystemCacheSettings
     size_t segments_batch_size = 20;
     std::optional<size_t> boundary_alignment;
     bool allow_background_download = true;
+    bool defer_local_download = false;
+    /// Set only on the versioned cache stage of a local file.
+    String deferred_local_file_version;
     bool allow_background_download_for_metadata_files_in_packed_storage = true;
     bool allow_background_download_during_fetch = true;
     /// Hint to callers (DiskObjectStorage / StorageObjectStorageSource) to enlarge the remote-FS

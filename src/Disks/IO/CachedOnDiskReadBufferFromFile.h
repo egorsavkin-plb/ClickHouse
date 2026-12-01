@@ -64,6 +64,7 @@ public:
     void setReadUntilPosition(size_t position) override;
 
     void setReadUntilEnd() override;
+    bool supportsRightBoundedReads() const override;
 
     void setIOSchedulingSettings(const IOSchedulingSettings & io_scheduling) override;
 
@@ -158,6 +159,7 @@ private:
 
         /// Read type: CACHED, REMOTE_FS_READ_BYPASS_CACHE, REMOTE_FS_READ_AND_PUT_IN_CACHE.
         ReadType read_type = ReadType::NONE;
+        size_t deferred_download_end = 0;
         /// Read buffer which either reads from local file (from cache)
         /// or from remote object storage.
         std::shared_ptr<ReadBufferFromFileBase> buf;
@@ -174,7 +176,7 @@ private:
 
     void initialize();
 
-    bool updateImplementationBufferIfNeeded();
+    void updateImplementationBufferIfNeeded();
 
     static void updateReadStateIfNeeded(
         FileSegment & file_segment,
@@ -217,6 +219,10 @@ private:
         bool skip_cache_on_disk_failure,
         LoggerPtr log);
 
+    void enqueueDeferredDownload(
+        const FileSegment & segment, size_t offset, size_t size, size_t object_size,
+        ReadFromFileSegmentState & read_state, const ReadInfo & read_info) const;
+
     static bool writeCache(
         char * data,
         size_t size,
@@ -238,7 +244,7 @@ private:
 
     bool nextFileSegmentsBatch();
 
-    bool completeFileSegmentAndGetNext();
+    void completeFileSegment();
 
     void appendFilesystemCacheLog(const FileSegment & file_segment, ReadType read_type);
 

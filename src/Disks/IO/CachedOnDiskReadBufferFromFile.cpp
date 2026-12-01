@@ -6,6 +6,7 @@
 #include <Disks/IO/createReadBufferFromFileBase.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Cached/CachedObjectStorage.h>
 #include <Interpreters/FileCache/FileCache.h>
+#include <Interpreters/FileCache/FileCacheUtils.h>
 #include <IO/BoundedReadBuffer.h>
 #include <IO/ReadBufferFromFile.h>
 #include <IO/ReadBufferFromFileDecorator.h>
@@ -288,7 +289,8 @@ bool CachedOnDiskReadBufferFromFile::nextFileSegmentsBatch()
             file_offset_of_buffer_end,
             size,
             info.cache_settings.segments_batch_size,
-            origin.user_id);
+            origin.user_id,
+            /* downloaded_only */ info.cache_settings.defer_local_download);
     }
     else
     {
@@ -332,6 +334,7 @@ void CachedOnDiskReadBufferFromFile::initialize()
         info.file_segments->size(), info.file_segments->toString(), file_offset_of_buffer_end, info.read_until_position);
 
     initialized = true;
+    info.file_segments->front().increasePriority();
 }
 
 namespace
@@ -861,7 +864,10 @@ CachedOnDiskReadBufferFromFile::prepareReadFromFileSegmentState(
     /// we do not resize file segment when write-through cache buffer is destructed,
     /// because we do not know at that moment if all data was fully sent or we just disconnected (this is in TODO to fix).
     /// So here we can have file segment size bigger than actual object size.
-    state->buf->setReadUntilPosition(std::min(range.right + 1, file_size_)); /// [..., range.right]
+    auto end = std::min(range.right + 1, file_size_);
+    if (info.cache_settings.defer_local_download && state->read_type != ReadType::CACHED)
+        end = std::min(end, info.read_until_position);
+    state->buf->setReadUntilPosition(end);
 
     switch (state->read_type)
     {
@@ -940,7 +946,7 @@ CachedOnDiskReadBufferFromFile::prepareReadFromFileSegmentState(
     return state;
 }
 
-bool CachedOnDiskReadBufferFromFile::completeFileSegmentAndGetNext()
+void CachedOnDiskReadBufferFromFile::completeFileSegment()
 {
     auto * current_file_segment = &info.file_segments->front();
     auto completed_range = current_file_segment->range();
@@ -963,23 +969,17 @@ bool CachedOnDiskReadBufferFromFile::completeFileSegmentAndGetNext()
     info.cache_file_reader.reset();
     info.remote_file_reader.reset();
 
+    /// Do not elect the next segment's downloader here. The next read may be on a
+    /// different thread (e.g. after an async prefetch).
     info.file_segments->completeAndPopFront(
         info.cache_settings.allow_background_download,
         /*force_shrink_to_downloaded_size=*/false);
 
     if (info.file_segments->empty() && !nextFileSegmentsBatch())
-        return false;
+        return;
 
-    current_file_segment = &info.file_segments->front();
-    current_file_segment->increasePriority();
-
-    state = prepareReadFromFileSegmentState(*current_file_segment, file_offset_of_buffer_end, info, getFileSize(), log);
-
-    LOG_TEST(
-        log, "New segment range: {}, old range: {}",
-        current_file_segment->range().toString(), completed_range.toString());
-
-    return true;
+    /// Preserve the cache queue ordering when advancing to the next segment.
+    info.file_segments->front().increasePriority();
 }
 
 CachedOnDiskReadBufferFromFile::~CachedOnDiskReadBufferFromFile()
@@ -1312,7 +1312,7 @@ void CachedOnDiskReadBufferFromFile::updateReadStateIfNeeded(
     }
 }
 
-bool CachedOnDiskReadBufferFromFile::updateImplementationBufferIfNeeded()
+void CachedOnDiskReadBufferFromFile::updateImplementationBufferIfNeeded()
 {
     chassert(!info.file_segments->empty());
     auto & file_segment = info.file_segments->front();
@@ -1320,12 +1320,9 @@ bool CachedOnDiskReadBufferFromFile::updateImplementationBufferIfNeeded()
 
     chassert(current_read_range.left <= file_offset_of_buffer_end);
     chassert(!file_segment.isDownloader(), getInfoForLog());
-
-    if (file_offset_of_buffer_end > current_read_range.right)
-        return completeFileSegmentAndGetNext();
+    chassert(file_offset_of_buffer_end <= current_read_range.right);
 
     updateReadStateIfNeeded(file_segment, file_offset_of_buffer_end, state, info, getFileSize(), log);
-    return true;
 }
 
 bool CachedOnDiskReadBufferFromFile::writeCache(
@@ -1428,6 +1425,8 @@ bool CachedOnDiskReadBufferFromFile::nextImplStep()
             chassert(!internal_buffer.empty());
             chassert(internal_buffer.begin());
 
+            internal_buffer.resize(original_buffer_size);
+
             if (info.file_segments->empty())
                 return;
 
@@ -1446,9 +1445,6 @@ bool CachedOnDiskReadBufferFromFile::nextImplStep()
                 file_segment.completePartAndResetDownloader();
             }
 
-            if (!internal_buffer.empty())
-                internal_buffer.resize(original_buffer_size);
-
             chassert(!file_segment.isDownloader(), "!isDownloader() failed in scope exit: " + getInfoForLog());
         }
         catch (...)
@@ -1458,16 +1454,9 @@ bool CachedOnDiskReadBufferFromFile::nextImplStep()
     });
 
     if (state)
-    {
-        bool can_read_further = updateImplementationBufferIfNeeded();
-        if (!can_read_further)
-            return false;
-    }
+        updateImplementationBufferIfNeeded();
     else
-    {
         state = prepareReadFromFileSegmentState(info.file_segments->front(), file_offset_of_buffer_end, info, getFileSize(), log);
-        info.file_segments->front().increasePriority();
-    }
 
     auto & file_segment = info.file_segments->front();
     const auto & current_read_range = file_segment.range();
@@ -1544,6 +1533,8 @@ bool CachedOnDiskReadBufferFromFile::nextImplStep()
             implementation_buffer_can_be_reused,
             skip_cache_on_disk_failure,
             log);
+        if (!info.cache_settings.deferred_local_file_version.empty())
+            enqueueDeferredDownload(file_segment, file_offset_of_buffer_end, size, getFileSize(), *state, info);
 
         chassert(state->buf->buffer().begin() == internal_buffer.begin());
         chassert(state->buf->available() == size);
@@ -1567,9 +1558,34 @@ bool CachedOnDiskReadBufferFromFile::nextImplStep()
     chassert(!file_segment.isDownloader(), "!isDownloader() failed in the end of nextImpl: " + getInfoForLog());
 
     if (file_offset_of_buffer_end > current_read_range.right)
-        completeFileSegmentAndGetNext();
+        completeFileSegment();
 
     return size;
+}
+
+void CachedOnDiskReadBufferFromFile::enqueueDeferredDownload(
+    const FileSegment & segment, size_t offset, size_t size, size_t object_size,
+    ReadFromFileSegmentState & read_state, const ReadInfo & read_info) const
+{
+    if (!size || read_state.read_type != ReadType::REMOTE_FS_READ_BYPASS_CACHE || segment.state() != FileSegment::State::DETACHED)
+        return;
+
+    const auto segment_size = cache->getMaxFileSegmentSize();
+    const auto alignment = std::min(read_info.cache_settings.boundary_alignment.value_or(cache->getBoundaryAlignment()), segment_size);
+    const auto block_size = std::min(alignment ? alignment : segment_size, size_t(FILECACHE_DEFAULT_FILE_SEGMENT_ALIGNMENT));
+    const auto end = offset + size;
+    if (read_state.deferred_download_end >= end)
+        return;
+    auto start = FileCacheUtils::roundDownToMultiple(std::max(offset, read_state.deferred_download_end), block_size);
+    while (start < end)
+    {
+        const auto length = std::min(block_size, object_size - start);
+        cache->enqueueDeferredLocalDownload(
+            read_info.cache_key, origin, read_info.source_file_path, read_info.cache_settings.deferred_local_file_version,
+            object_size, start, length, read_info.cache_settings.reserve_space_wait_lock_timeout_milliseconds);
+        start += length;
+    }
+    read_state.deferred_download_end = start;
 }
 
 size_t CachedOnDiskReadBufferFromFile::readFromFileSegment(
@@ -1673,8 +1689,10 @@ size_t CachedOnDiskReadBufferFromFile::readFromFileSegment(
             ProfileEvents::increment(ProfileEvents::CachedReadBufferReadFromCacheBytes, size);
             ProfileEvents::increment(ProfileEvents::CachedReadBufferReadFromCacheMicroseconds, elapsed);
         }
-        else
+        else if (!info.cache_settings.defer_local_download
+            || !dynamic_cast<const CachedOnDiskReadBufferFromFile *>(state.buf.get()))
         {
+            /// The inner versioned cache already accounted this read as either a hit or miss.
             ProfileEvents::increment(ProfileEvents::CachedReadBufferReadFromCacheMisses);
             ProfileEvents::increment(ProfileEvents::CachedReadBufferReadFromSourceBytes, size);
             ProfileEvents::increment(ProfileEvents::CachedReadBufferReadFromSourceMicroseconds, elapsed);
@@ -1931,7 +1949,8 @@ size_t CachedOnDiskReadBufferFromFile::readBigAt(
             /* offset */range_begin,
             /* size */n,
             /* batch_size */0,
-            origin.user_id);
+            origin.user_id,
+            /* downloaded_only */ current_info.cache_settings.defer_local_download);
     }
     else
     {
@@ -2065,6 +2084,8 @@ size_t CachedOnDiskReadBufferFromFile::readBigAt(
             implementation_buffer_can_be_reused,
             skip_cache_on_disk_failure,
             log);
+        if (!current_info.cache_settings.deferred_local_file_version.empty())
+            enqueueDeferredDownload(file_segment, offset, size, object_size, *current_state, current_info);
 
         if (current_info.cache_settings.verbose_logging)
             LOG_TEST(
@@ -2202,6 +2223,13 @@ void CachedOnDiskReadBufferFromFile::setReadUntilPosition(size_t position)
 void CachedOnDiskReadBufferFromFile::setReadUntilEnd()
 {
     setReadUntilPosition(getFileSize());
+}
+
+bool CachedOnDiskReadBufferFromFile::supportsRightBoundedReads() const
+{
+    /// This local cache can be nested under the inode-key cache. Its offset must advance
+    /// by exactly the returned bytes; wrapping it in `BoundedReadBuffer` would hide that.
+    return !info.cache_settings.deferred_local_file_version.empty();
 }
 
 void CachedOnDiskReadBufferFromFile::setIOSchedulingSettings(const IOSchedulingSettings & io_scheduling)

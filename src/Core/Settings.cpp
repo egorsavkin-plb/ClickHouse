@@ -9424,6 +9424,9 @@ Only has an effect in ClickHouse Cloud. Show the `certificate` and `signature` c
 Allow filesystem cache to enqueue background downloads for data read from remote storage. Disable to keep downloads in the foreground for the current query/session.
 )", 0, \
         {"25.11", true, true, "New setting to control background downloads in filesystem cache per query."}) \
+    DECLARE(Bool, local_filesystem_cache_defer_download, true, R"(
+For a local disk with a filesystem cache, read cache misses directly from the source and let background workers copy the missed segments into the cache. The query does not wait for the fill. A full queue or a recently modified source file skips the fill. Requires `filesystem_cache_allow_background_download` and a filesystem cache with background download threads. Has no effect when `read_from_filesystem_cache_if_exists_otherwise_bypass_cache` or `use_reader_executor` is enabled.
+)", 0) \
     DECLARE(Bool, filesystem_cache_enable_background_download_for_metadata_files_in_packed_storage, true, R"(
 Only has an effect in ClickHouse Cloud. Wait time to lock cache for space reservation in filesystem cache
 )", 0, \

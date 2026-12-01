@@ -11,6 +11,7 @@
 #include <Common/atomicRename.h>
 #include <Common/formatReadable.h>
 #include <Disks/IO/createReadBufferFromFileBase.h>
+#include <Disks/IO/getThreadPoolReader.h>
 #include <IO/ReadPipeline.h>
 #include <Disks/loadLocalDiskConfig.h>
 #include <Disks/TemporaryFileOnDisk.h>
@@ -86,6 +87,16 @@ FileCacheKey makeLocalFileCacheKey(const struct stat & file_stat)
         "local:{}:{}",
         static_cast<UInt64>(file_stat.st_dev),
         static_cast<UInt64>(file_stat.st_ino)));
+}
+
+String getDeferredLocalFileVersion(const struct stat & file_stat)
+{
+    return fmt::format("{}:{}", file_stat.st_dev, computeFileCacheVersionToken(file_stat));
+}
+
+FileCacheKey makeDeferredLocalFileCacheKey(const String & version)
+{
+    return FileCacheKey::fromPath("local-deferred:" + version);
 }
 
 /// Frozen clones created by `ALTER TABLE ... FREEZE` live under a `shadow` directory
@@ -527,7 +538,10 @@ void DiskLocal::invalidateCacheEntry(const struct stat & file_stat) const
 {
     if (!filesystem_cache || !filesystem_cache->isInitialized() || !S_ISREG(file_stat.st_mode))
         return;
-    filesystem_cache->removeKeyIfExists(makeFileCacheKey(file_stat), FileCache::getCommonOrigin().user_id);
+    const auto & user_id = FileCache::getCommonOrigin().user_id;
+    filesystem_cache->removeKeyIfExists(makeFileCacheKey(file_stat), user_id);
+    if (isFileCacheVersionTokenSettled(file_stat))
+        filesystem_cache->removeKeyIfExists(makeDeferredLocalFileCacheKey(getDeferredLocalFileVersion(file_stat)), user_id);
 }
 
 void DiskLocal::invalidateCacheEntry(const String & path) const
@@ -648,6 +662,17 @@ void DiskLocal::prepareRead(
         /// The source file's pages behind reads copied into the cache would keep the same bytes in RAM twice.
         cached_settings.filesystem_cache_settings.drop_source_page_cache = true;
 
+        const bool defer_download = settings.filesystem_cache_settings.defer_local_download
+            && settings.filesystem_cache_settings.allow_background_download
+            && !settings.filesystem_cache_settings.read_if_exists_otherwise_bypass
+            && !settings.reader_executor.enabled;
+        cached_settings.filesystem_cache_settings.defer_local_download = defer_download;
+        if (defer_download)
+        {
+            cached_settings.filesystem_cache_settings.read_if_exists_otherwise_bypass = true;
+            cached_settings.filesystem_cache_settings.drop_source_page_cache = false;
+        }
+
         pipeline.setLocalFileSource(
             full_path.string(),
             StoredObjects{obj},
@@ -655,15 +680,41 @@ void DiskLocal::prepareRead(
             read_hint);
 
         std::shared_ptr<FilesystemCacheLog> cache_log;
-        if (auto global_context = Context::getGlobalContextInstance())
+        auto global_context = Context::getGlobalContextInstance();
+        if (global_context)
             cache_log = global_context->getFilesystemCacheLog();
 
+        const auto cache_key = makeFileCacheKey(file_stat);
+        const auto origin = filesystem_cache->getCommonOriginWithSegmentKeyType(full_path.string());
+        if (defer_download && isFileCacheVersionTokenSettled(file_stat))
+        {
+            /// Deferred fills use a versioned key so they cannot publish stale bytes under the
+            /// inode key after a rewrite. Keep write-through hits in the outer, inode-keyed cache.
+            auto deferred_settings = cached_settings.filesystem_cache_settings;
+            deferred_settings.deferred_local_file_version = getDeferredLocalFileVersion(file_stat);
+            auto deferred_key = makeDeferredLocalFileCacheKey(deferred_settings.deferred_local_file_version);
+            pipeline.needFilesystemCache(filesystem_cache, deferred_key, origin, std::move(deferred_settings));
+        }
         pipeline.needFilesystemCache(
             filesystem_cache,
-            makeFileCacheKey(file_stat),
-            filesystem_cache->getCommonOriginWithSegmentKeyType(full_path.string()),
+            cache_key,
+            origin,
             cached_settings.filesystem_cache_settings,
             cache_log);
+
+        /// Prefetch through the cache instead of prefetching the underlying local file.
+        /// Each task reads and fills the cache on the same thread, preserving downloader
+        /// ownership while allowing the query to decompress previously read bytes.
+        if (global_context && settings.local_fs_settings.prefetch
+            && settings.local_fs_settings.method == LocalFSReadMethod::pread_threadpool
+            && !settings.reader_executor.enabled
+            && !cached_settings.filesystem_cache_settings.read_if_exists_otherwise_bypass)
+        {
+            pipeline.needAsyncPrefetch(
+                global_context->getThreadPoolReader(FilesystemReaderType::ASYNCHRONOUS_REMOTE_FS_READER),
+                global_context->getAsyncReadCounters(),
+                global_context->getFilesystemReadPrefetchesLog());
+        }
 
         /// The filesystem cache replaces the RAM page cache for this disk:
         /// stacking both would keep the same bytes in RAM and on the cache disk.

@@ -160,7 +160,7 @@ void AsynchronousBoundedReadBuffer::prefetch(Priority priority)
     if (prefetch_future.valid())
         return;
 
-    if (!hasPendingDataToRead())
+    if (!hasPendingDataToRead() || (read_ahead_on_cache_miss && file_offset_of_buffer_end >= getFileSize()))
         return;
 
     last_prefetch_info.submit_time = std::chrono::system_clock::now();
@@ -248,11 +248,17 @@ void AsynchronousBoundedReadBuffer::appendToPrefetchLog(
 
 bool AsynchronousBoundedReadBuffer::nextImpl()
 {
+    return nextImpl(/* continue_prefetch */ true);
+}
+
+bool AsynchronousBoundedReadBuffer::nextImpl(bool continue_prefetch)
+{
     if (!hasPendingDataToRead())
         return false;
 
     chassert(file_offset_of_buffer_end <= getFileSize());
     size_t old_file_offset_of_buffer_end = file_offset_of_buffer_end;
+    auto prefetch_priority = last_prefetch_info.priority;
 
     IAsynchronousReader::Result result;
     if (prefetch_future.valid())
@@ -340,6 +346,11 @@ bool AsynchronousBoundedReadBuffer::nextImpl()
         file_offset_of_buffer_end = *read_until_position;
     }
 
+    /// The caller can work on this buffer while the worker reads and caches the next chunk.
+    /// Only continue a prefetch that missed the cache and had an explicit right boundary.
+    if (continue_prefetch && read_ahead_on_cache_miss && result.read_on_worker && read_until_position && !working_buffer.empty())
+        prefetch(prefetch_priority);
+
     return !working_buffer.empty();
 }
 
@@ -387,7 +398,7 @@ off_t AsynchronousBoundedReadBuffer::seek(off_t offset, int whence)
             read_from_prefetch = true;
 
             /// Read from prefetch buffer and recheck if the new position is valid inside.
-            if (nextImpl())
+            if (nextImpl(/* continue_prefetch */ false))
                 continue;
         }
 

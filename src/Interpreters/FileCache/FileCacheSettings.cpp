@@ -1,4 +1,5 @@
 #include <Interpreters/FileCache/FileCacheSettings.h>
+#include <Core/Defines.h>
 
 #include <Core/BaseSettings.h>
 #include <Core/BaseSettingsFwdMacrosImpl.h>
@@ -44,7 +45,8 @@ namespace ErrorCodes
     DECLARE(FileCachePolicy, cache_policy, FILECACHE_DEFAULT_CACHE_POLICY, "Cache eviction policy", 0) \
     DECLARE(Double, slru_size_ratio, FILECACHE_DEFAULT_SLRU_RATIO, "SLRU cache policy size ratio of protected to probationary elements", 0) \
     DECLARE(UInt64, background_download_threads, FILECACHE_DEFAULT_BACKGROUND_DOWNLOAD_THREADS, "Number of background download threads. Value 0 disables background download", 0) \
-    DECLARE(UInt64, background_download_queue_size_limit, FILECACHE_DEFAULT_BACKGROUND_DOWNLOAD_QUEUE_SIZE_LIMIT, "Maximum number of file segments in the background download queue. Value 0 means no limit. Background download is disabled when background_download_threads is 0", 0) \
+    DECLARE(UInt64, deferred_local_download_max_bytes_per_second, 32 * 1024 * 1024, "Aggregate bandwidth limit in bytes per second for deferred local cache fills. Each byte copied is charged once. Value 0 means unlimited", 0) \
+    DECLARE(UInt64, background_download_queue_size_limit, FILECACHE_DEFAULT_BACKGROUND_DOWNLOAD_QUEUE_SIZE_LIMIT, "Maximum number of file segments in the background download queue. Value 0 means no limit for continuation downloads; deferred local fills use the default limit in that case. Background download is disabled when background_download_threads is 0", 0) \
     DECLARE(UInt64, background_download_max_file_segment_size, FILECACHE_DEFAULT_MAX_FILE_SEGMENT_SIZE_WITH_BACKGROUND_DOWLOAD, "Alignment-rounded prefetch threshold for an already-started segment, not a cap on total segment size. Below this size, background download fills up to the value rounded up to boundary_alignment. Once downloaded_size reaches it, background download continues up to downloaded_size rounded up to boundary_alignment", 0) \
     DECLARE(NonZeroUInt64, load_metadata_threads, FILECACHE_DEFAULT_LOAD_METADATA_THREADS, "Maximum number of threads used to load cache metadata at server startup", 0) \
     DECLARE(Bool, load_metadata_asynchronously, false, "Enables asynchronous loading of metadata on server startup", 0) \
@@ -275,6 +277,10 @@ void FileCacheSettings::validate()
 
     if (settings[FileCacheSetting::max_size].changed && settings[FileCacheSetting::max_size] == 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "`max_size` cannot be 0");
+
+    const auto deferred_download_rate = settings[FileCacheSetting::deferred_local_download_max_bytes_per_second].value;
+    if (deferred_download_rate && deferred_download_rate < DBMS_DEFAULT_BUFFER_SIZE)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "`deferred_local_download_max_bytes_per_second` must be 0 or at least 1 MiB/s");
 
     if (settings[FileCacheSetting::overcommit_eviction_evict_step] == 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "`overcommit_eviction_evict_step` cannot be zero");

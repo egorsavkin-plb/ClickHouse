@@ -92,6 +92,9 @@ public:
         bool from_os_page_cache = false;
 
         std::unique_ptr<Stopwatch> execution_watch = {};
+
+        /// Set by `ThreadPoolRemoteFSReader` when a cache miss was read on a worker.
+        bool read_on_worker = false;
     };
 
     /// Submit request and obtain a handle. This method don't perform any waits.

@@ -1,7 +1,6 @@
 #include <Interpreters/FileCache/FileCache.h>
 
 #include <IO/Operators.h>
-#include <IO/ReadBufferFromFileDescriptor.h>
 #include <IO/ReadHelpers.h>
 #include <IO/ReadSettings.h>
 #include <IO/WriteBufferFromFile.h>
@@ -17,7 +16,6 @@
 #include <Common/Hex.h>
 #include <Common/callOnce.h>
 #include <Common/Exception.h>
-#include <Common/filesystemHelpers.h>
 #include <Common/ThreadPool.h>
 #include <Common/ElapsedTimeProfileEventIncrement.h>
 #include <Common/FailPoint.h>
@@ -28,7 +26,6 @@
 #include <Common/DimensionalMetrics.h>
 #include <Common/HistogramMetrics.h>
 #include <base/unit.h>
-#include <base/scope_guard.h>
 #if ENABLE_DISTRIBUTED_CACHE
 #include <Interpreters/FileCache/OvercommitFileCachePriority.h>
 #endif
@@ -42,8 +39,6 @@
 #include <mutex>
 #include <tuple>
 #include <vector>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <Interpreters/FileCache/FileSegmentInfo.h>
 
 
@@ -120,7 +115,6 @@ namespace FileCacheSetting
     extern const FileCacheSettingsUInt64 background_download_threads;
     extern const FileCacheSettingsUInt64 background_download_queue_size_limit;
     extern const FileCacheSettingsUInt64 background_download_max_file_segment_size;
-    extern const FileCacheSettingsUInt64 deferred_local_download_max_bytes_per_second;
     extern const FileCacheSettingsDouble keep_free_space_size_ratio;
     extern const FileCacheSettingsDouble keep_free_space_elements_ratio;
     extern const FileCacheSettingsUInt64 keep_free_space_remove_batch;
@@ -308,8 +302,6 @@ FileCache::FileCache(const std::string & cache_name, const FileCacheSettings & s
     , boundary_alignment(settings[FileCacheSetting::boundary_alignment])
     , reserve_granularity(settings[FileCacheSetting::reserve_granularity])
     , background_download_max_file_segment_size(settings[FileCacheSetting::background_download_max_file_segment_size])
-    , deferred_local_download_throttler(
-          settings[FileCacheSetting::deferred_local_download_max_bytes_per_second].value)
     , load_metadata_threads(settings[FileCacheSetting::load_metadata_threads])
     , load_metadata_asynchronously(settings[FileCacheSetting::load_metadata_asynchronously])
     , write_cache_per_user_directory(isOvercommitPolicy(settings[FileCacheSetting::cache_policy]))
@@ -653,7 +645,7 @@ void FileCache::initializeImpl(bool load_metadata)
 }
 
 FileSegments FileCache::getImpl(
-    const LockedKey & locked_key, const FileSegment::Range & range, size_t file_segments_limit, bool ignore_bypass_threshold, bool downloaded_only) const
+    const LockedKey & locked_key, const FileSegment::Range & range, size_t file_segments_limit, bool ignore_bypass_threshold) const
 {
     /// Given range = [left, right] and non-overlapping ordered set of file segments,
     /// find list [segment1, ..., segmentN] of segments which intersect with given range.
@@ -671,9 +663,6 @@ FileSegments FileCache::getImpl(
     FileSegments result;
     auto add_to_result = [&](const FileSegmentMetadata & file_segment_metadata)
     {
-        if (downloaded_only && !file_segment_metadata.file_segment->isDownloaded())
-            return true;
-
         if (file_segments_limit && result.size() == file_segments_limit)
             return false;
 
@@ -999,79 +988,6 @@ FileSegmentsHolderPtr FileCache::set(
     throw Exception(ErrorCodes::LOGICAL_ERROR, "Having intersection with already existing cache");
 }
 
-void FileCache::enqueueDeferredLocalDownload(
-    const Key & key, const OriginInfo & origin, const String & source_path,
-    const String & source_version, size_t file_size, size_t offset, size_t size, size_t reserve_timeout_ms) try
-{
-    if (shutdown)
-        return;
-
-    /// This callback is owned and joined by this cache's download queue. It deliberately
-    /// owns neither the cache nor the query reader, and can run after the query exits.
-    metadata.tryEnqueueDeferredDownload({key, offset}, [this, key, origin, source_path, source_version, file_size, offset, size, reserve_timeout_ms]
-    {
-        if (shutdown)
-            return;
-
-        /// Pace the source read and cache write together. Wait before opening the file or
-        /// holding cache metadata so throttled fills do not hold space or pin segments.
-        deferred_local_download_throttler.throttle(size, Throttler::unlimited_block_ns);
-        if (shutdown)
-            return;
-
-        /// Do not block opening a replaced path that is no longer a regular file.
-        int fd = ::open(source_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0)
-            return;
-        SCOPE_EXIT({ ::close(fd); });
-        ReadBufferFromFileDescriptorPRead source(fd, 0, nullptr, 0, file_size);
-        const auto source_matches = [&]
-        {
-            struct stat st{};
-            return ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink != 0
-                && fmt::format("{}:{}", st.st_dev, computeFileCacheVersionToken(st)) == source_version;
-        };
-        if (!source_matches())
-            return;
-
-        auto holder = trySet(key, offset, size, CreateFileSegmentSettings(FileSegmentKind::Regular), origin);
-        if (!holder)
-            return;
-
-        /// Read before publishing any bytes. A changed/truncated source leaves only empty
-        /// segments, which are removed when the holder goes away.
-        Memory<> memory(size);
-        if (source.readBigAt(memory.data(), size, offset, {}) != size || !source_matches() || shutdown)
-            return;
-
-        while (!holder->empty())
-        {
-            if (shutdown)
-                return;
-            auto & segment = holder->front();
-            if (segment.getOrSetDownloader() != FileSegment::getCallerId())
-                return;
-
-            std::string failure_reason;
-            if (!segment.reserve(segment.range().size(), reserve_timeout_ms, failure_reason))
-                return;
-
-            segment.write(memory.data() + (segment.offset() - offset), segment.range().size(), segment.offset());
-            /// Finalize the writer before releasing its holder, without holding the key lock
-            /// used by foreground cache lookups.
-            segment.completePartAndResetDownloader();
-            holder->completeAndPopFront(/* allow_background_download */ false, /* force_shrink_to_downloaded_size */ false);
-        }
-#if defined(POSIX_FADV_DONTNEED)
-        ::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(size), POSIX_FADV_DONTNEED);
-#endif
-    });
-}
-catch (...)
-{
-    tryLogCurrentException(log, "Could not queue a deferred local cache fill");
-}
-
 FileSegmentsHolderPtr
 FileCache::getOrSet(
     const Key & key,
@@ -1248,8 +1164,7 @@ FileSegmentsHolderPtr FileCache::get(
     size_t offset,
     size_t size,
     size_t file_segments_limit,
-    const UserID & user_id,
-    bool downloaded_only)
+    const UserID & user_id)
 {
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::FilesystemCacheGetMicroseconds);
 
@@ -1262,7 +1177,7 @@ FileSegmentsHolderPtr FileCache::get(
         FileSegment::Range range(offset, offset + size - 1);
 
         /// Get all segments which intersect with the given range.
-        auto file_segments = getImpl(*locked_key, range, file_segments_limit, /* ignore_bypass_threshold */ false, downloaded_only);
+        auto file_segments = getImpl(*locked_key, range, file_segments_limit);
         if (!file_segments.empty())
         {
             if (file_segments_limit)
@@ -2890,14 +2805,6 @@ void FileCache::applySettingsIfPossible(const FileCacheSettings & new_settings, 
         return;
 
     std::lock_guard lock(apply_settings_mutex);
-
-    if (new_settings[FileCacheSetting::deferred_local_download_max_bytes_per_second]
-        != actual_settings[FileCacheSetting::deferred_local_download_max_bytes_per_second])
-    {
-        deferred_local_download_throttler.setMaxSpeed(new_settings[FileCacheSetting::deferred_local_download_max_bytes_per_second]);
-        actual_settings[FileCacheSetting::deferred_local_download_max_bytes_per_second]
-            = new_settings[FileCacheSetting::deferred_local_download_max_bytes_per_second];
-    }
 
     if (new_settings[FileCacheSetting::background_download_queue_size_limit] != actual_settings[FileCacheSetting::background_download_queue_size_limit]
         && metadata.setBackgroundDownloadQueueSizeLimit(new_settings[FileCacheSetting::background_download_queue_size_limit]))

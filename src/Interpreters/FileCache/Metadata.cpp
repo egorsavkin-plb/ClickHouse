@@ -25,7 +25,6 @@ namespace CurrentMetrics
 
 namespace ProfileEvents
 {
-    extern const Event FilesystemCacheBackgroundDownloadQueuePush;
     extern const Event FilesystemCacheLockOriginPoolMicroseconds;
     extern const Event FilesystemCacheCreatedKeyDirectories;
 }
@@ -869,41 +868,14 @@ public:
             if (cancelled || (queue_size_limit && queue.size() >= queue_size_limit))
                 return false;
             queue.push(DownloadInfo{file_segment->key(), file_segment->offset(), file_segment});
-            CurrentMetrics::add(CurrentMetrics::FilesystemCacheDownloadQueueElements);
         }
 
+        CurrentMetrics::add(CurrentMetrics::FilesystemCacheDownloadQueueElements);
         cv.notify_one();
         return true;
     }
 
     bool setQueueLimit(size_t size) { return queue_size_limit.exchange(size) != size; }
-
-    bool tryAddDeferred(FileCacheKeyAndOffset segment, std::function<void()> download)
-    {
-        {
-            std::lock_guard lock(mutex);
-            if (cancelled)
-                return false;
-
-            const auto limit = queue_size_limit.load();
-            const auto deferred_limit = limit ? limit : FILECACHE_DEFAULT_BACKGROUND_DOWNLOAD_QUEUE_SIZE_LIMIT;
-            if (queue.size() >= deferred_limit || !deferred_downloads.insert(segment).second)
-                return false;
-
-            try
-            {
-                queue.push(DownloadInfo{segment.first, segment.second, {}, std::move(download)});
-            }
-            catch (...)
-            {
-                deferred_downloads.erase(segment);
-                throw;
-            }
-            CurrentMetrics::add(CurrentMetrics::FilesystemCacheDownloadQueueElements);
-        }
-        cv.notify_one();
-        return true;
-    }
 
 private:
     void cancel()
@@ -911,10 +883,6 @@ private:
         {
             std::lock_guard lock(mutex);
             cancelled = true;
-            CurrentMetrics::sub(CurrentMetrics::FilesystemCacheDownloadQueueElements, queue.size());
-            while (!queue.empty())
-                queue.pop();
-            deferred_downloads.clear();
         }
         cv.notify_all();
     }
@@ -926,6 +894,12 @@ private:
 
     struct DownloadInfo
     {
+        DownloadInfo(
+            const CacheMetadata::Key & key_,
+            const size_t & offset_,
+            const std::weak_ptr<FileSegment> & file_segment_)
+            : key(key_), offset(offset_), file_segment(file_segment_) {}
+
         CacheMetadata::Key key;
         size_t offset;
         /// We keep weak pointer to file segment
@@ -933,11 +907,9 @@ private:
         /// because file segment at key:offset count be removed and added back to metadata
         /// before we actually started background download.
         std::weak_ptr<FileSegment> file_segment;
-        std::function<void()> deferred_download{};
     };
 
     std::queue<DownloadInfo> queue;
-    std::unordered_set<FileCacheKeyAndOffset, FileCacheKeyAndOffsetHash> deferred_downloads;
 };
 
 void CacheMetadata::downloadThreadFunc(const bool & stop_flag)
@@ -948,43 +920,28 @@ void CacheMetadata::downloadThreadFunc(const bool & stop_flag)
         Key key;
         size_t offset = 0;
         std::weak_ptr<FileSegment> file_segment_weak;
-        std::function<void()> deferred_download;
 
         {
             std::unique_lock lock(download_queue->mutex);
             if (download_queue->cancelled || stop_flag)
                 return;
 
-            download_queue->cv.wait(lock, [&] { return download_queue->cancelled || !download_queue->queue.empty() || stop_flag; });
-            if (download_queue->cancelled || stop_flag)
-                return;
+            if (download_queue->queue.empty())
+            {
+                download_queue->cv.wait(lock, [&](){ return download_queue->cancelled || !download_queue->queue.empty() || stop_flag; });
+                if (download_queue->cancelled || stop_flag)
+                    return;
+            }
 
-            auto entry = std::move(download_queue->queue.front());
+            auto entry = download_queue->queue.front();
             key = entry.key;
             offset = entry.offset;
-            file_segment_weak = std::move(entry.file_segment);
-            deferred_download = std::move(entry.deferred_download);
+            file_segment_weak = entry.file_segment;
 
             download_queue->queue.pop();
-            CurrentMetrics::sub(CurrentMetrics::FilesystemCacheDownloadQueueElements);
         }
 
-        if (deferred_download)
-        {
-            SCOPE_EXIT({
-                std::lock_guard lock(download_queue->mutex);
-                download_queue->deferred_downloads.erase({key, offset});
-            });
-            try
-            {
-                deferred_download();
-            }
-            catch (...)
-            {
-                tryLogCurrentException(log, "Failed to fill a deferred local cache segment");
-            }
-            continue;
-        }
+        CurrentMetrics::sub(CurrentMetrics::FilesystemCacheDownloadQueueElements);
 
         try
         {
@@ -1166,15 +1123,6 @@ void CacheMetadata::shutdown()
 bool CacheMetadata::isBackgroundDownloadEnabled()
 {
     return download_threads_num;
-}
-
-bool CacheMetadata::tryEnqueueDeferredDownload(FileCacheKeyAndOffset segment, std::function<void()> download)
-{
-    if (!isBackgroundDownloadEnabled() || !download_queue->tryAddDeferred(segment, std::move(download)))
-        return false;
-
-    ProfileEvents::increment(ProfileEvents::FilesystemCacheBackgroundDownloadQueuePush);
-    return true;
 }
 
 bool CacheMetadata::setBackgroundDownloadThreads(size_t threads_num)

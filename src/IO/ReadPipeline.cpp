@@ -804,9 +804,11 @@ std::unique_ptr<ReadBufferFromFileBase> ReadPipeline::wrapAsyncPrefetch(std::uni
 {
     /// -- Stage 5: Async prefetch --
     /// Only applied when a caller explicitly requests it via `needAsyncPrefetch`.
-    /// `DiskLocal` can use this stage to prefetch through the filesystem cache.
-    /// Without the filesystem cache, local reads rely on `createReadBufferFromFileBase`
-    /// for descriptor-level prefetching.
+    /// Today that's `DiskObjectStorage::prepareRead` (for remote reads with
+    /// `remote_fs_method=threadpool` or distributed cache) and
+    /// `StorageObjectStorageSource`. Local reads do not use this stage — they
+    /// rely on `createReadBufferFromFileBase` (which can itself be async at the
+    /// file-descriptor level via `pread_threadpool`/`io_uring`).
     if (!async_prefetch || !async_prefetch->reader)
         return impl;
 
@@ -817,8 +819,7 @@ std::unique_ptr<ReadBufferFromFileBase> ReadPipeline::wrapAsyncPrefetch(std::uni
     if (total_size > 0)
         async_buffer_size = std::min(async_buffer_size, total_size);
 
-    const bool local_source = std::holds_alternative<LocalFileSource>(source->source);
-    size_t min_bytes_for_seek = local_source ? 0 : settings.remote_fs_settings.min_bytes_for_seek;
+    size_t min_bytes_for_seek = settings.remote_fs_settings.min_bytes_for_seek;
 #if ENABLE_DISTRIBUTED_CACHE
     /// When distributed cache is active, use its min_bytes_for_seek
     /// (typically larger, since seeks within the cache are cheaper).
@@ -835,7 +836,7 @@ std::unique_ptr<ReadBufferFromFileBase> ReadPipeline::wrapAsyncPrefetch(std::uni
         ? memory_cache->page_cache_settings.block_size
         : settings.page_cache_settings.block_size;
 
-    auto buffer = std::make_unique<AsynchronousBoundedReadBuffer>(
+    return std::make_unique<AsynchronousBoundedReadBuffer>(
         std::move(impl),
         *async_prefetch->reader,
         async_buffer_size,
@@ -845,11 +846,6 @@ std::unique_ptr<ReadBufferFromFileBase> ReadPipeline::wrapAsyncPrefetch(std::uni
         settings.enable_filesystem_read_prefetches_log,
         async_prefetch->async_read_counters,
         async_prefetch->prefetches_log);
-
-    if (local_source)
-        buffer->enableReadAheadOnCacheMiss();
-
-    return buffer;
 }
 
 std::unique_ptr<ReadBufferFromFileBase> ReadPipeline::wrapDecryption(std::unique_ptr<ReadBufferFromFileBase> impl) const

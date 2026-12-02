@@ -1,7 +1,6 @@
 Cold read (read-through into cache) with prefetch
 OK
 1
-1
 Warm read (cache hits) with prefetch, single and multi-threaded
 OK
 OK

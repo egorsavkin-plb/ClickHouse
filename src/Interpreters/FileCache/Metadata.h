@@ -256,8 +256,6 @@ public:
 
     bool isBackgroundDownloadEnabled();
 
-    bool tryEnqueueDeferredDownload(FileCacheKeyAndOffset segment, std::function<void()> download);
-
     size_t alignFileSize(size_t file_size) const;
 
     bool useRealDiskSize() const;

@@ -8,7 +8,6 @@
 #include <Interpreters/FileCache/FileCache.h>
 #include <IO/BoundedReadBuffer.h>
 #include <IO/ReadBufferFromFile.h>
-#include <IO/ReadBufferFromFileDecorator.h>
 #include <IO/ReadBufferFromS3.h>
 #include <Common/Scheduler/CurrentCPULease.h>
 #include <IO/IReadBufferMetadataProvider.h>
@@ -69,38 +68,6 @@ namespace
         "(eviction, expiry, writer failure or server restart). "
         "The query has to be retried",
         offset, end_offset, key);
-}
-
-#if defined(POSIX_FADV_DONTNEED)
-/// The fd of the innermost descriptor-based reader, or -1 for non-fd buffers (object storage).
-int getLocalFD(const ReadBufferFromFileBase * buf)
-{
-    while (buf)
-    {
-        if (const auto * fd_buf = dynamic_cast<const ReadBufferFromFileDescriptor *>(buf))
-            return fd_buf->getFD();
-        const auto * decorator = dynamic_cast<const ReadBufferFromFileDecorator *>(buf);
-        if (!decorator)
-            break;
-        buf = dynamic_cast<const ReadBufferFromFileBase *>(&decorator->getWrappedReadBuffer());
-    }
-    return -1;
-}
-#endif
-
-/// Drop the source file's page-cache pages for [offset, offset + size): these bytes are (being)
-/// copied into the filesystem cache, so keeping them in RAM for the source too double-caches them.
-/// They are clean (just read), so the kernel drops them immediately. Best-effort, Linux only.
-void dropSourcePageCache(
-    [[maybe_unused]] const ReadBufferFromFileBase * buf,
-    [[maybe_unused]] size_t offset,
-    [[maybe_unused]] size_t size)
-{
-#if defined(POSIX_FADV_DONTNEED)
-    const int fd = getLocalFD(buf);
-    if (fd >= 0)
-        ::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(size), POSIX_FADV_DONTNEED);
-#endif
 }
 
 }
@@ -560,14 +527,10 @@ std::shared_ptr<ReadBufferFromFileBase> getRemoteReadBuffer(
             if (remote_fs_segment_reader
                 && remote_fs_segment_reader->getFileOffsetOfBufferEnd() != file_segment.getCurrentWriteOffset())
             {
-                /// The previous downloader left the reader past the segment's
-                /// write offset (it buffered more than was written to the
-                /// cache). Continuing from it would splice bytes from a wrong
-                /// file offset into the segment, so start over with a fresh
-                /// reader positioned exactly at the write offset instead of
-                /// trusting the seek back. Remote readers are stateless range
-                /// readers and never diverge; a stateful local `pread` reader
-                /// behind `BoundedReadBuffer` can.
+                /// The previous downloader left the reader past the segment's write offset
+                /// (it buffered more than was written to the cache). Continuing from it would
+                /// splice bytes from a wrong file offset into the segment, so start over with
+                /// a fresh reader positioned exactly at the write offset.
                 file_segment.resetRemoteFileReader();
                 remote_fs_segment_reader.reset();
             }
@@ -1446,7 +1409,7 @@ bool CachedOnDiskReadBufferFromFile::nextImplStep()
                 file_segment.completePartAndResetDownloader();
             }
 
-            if (!internal_buffer.empty())
+            if (use_external_buffer && !internal_buffer.empty())
                 internal_buffer.resize(original_buffer_size);
 
             chassert(!file_segment.isDownloader(), "!isDownloader() failed in scope exit: " + getInfoForLog());
@@ -1472,7 +1435,7 @@ bool CachedOnDiskReadBufferFromFile::nextImplStep()
     auto & file_segment = info.file_segments->front();
     const auto & current_read_range = file_segment.range();
 
-    if (state->read_type == ReadType::CACHED)
+    if (use_external_buffer && state->read_type == ReadType::CACHED)
     {
         /// We allocate buffers not less than 1M so that s3 requests will not be too small. But the same buffers (members of AsynchronousReadIndirectBufferFromRemoteFS)
         /// are used for reading from files. Some of these readings are fairly small and their performance degrade when we use big buffers (up to ~20% for queries like Q23 from ClickBench).
@@ -1685,9 +1648,6 @@ size_t CachedOnDiskReadBufferFromFile::readFromFileSegment(
     {
         chassert(state.buf->available());
         bool download_current_segment_succeeded = false;
-        /// Whether this read went to the source bypassing the cache from the start
-        /// (as opposed to a download that failed below and flipped to bypass).
-        const bool bypassed_cache = state.read_type == ReadType::REMOTE_FS_READ_BYPASS_CACHE;
         if (do_download)
         {
             chassert(
@@ -1765,14 +1725,6 @@ size_t CachedOnDiskReadBufferFromFile::readFromFileSegment(
 
         if (do_download && download_current_segment_succeeded)
             chassert(file_segment.getCurrentWriteOffset() >= offset + size);
-
-        /// The bytes just read from the source are (being) duplicated into the filesystem
-        /// cache: release the source's page-cache copy so the same bytes do not occupy RAM
-        /// twice. Skipped when a cache write failed mid-segment — then the source's pages
-        /// are the only cached copy left.
-        if (info.cache_settings.drop_source_page_cache
-            && (bypassed_cache || download_current_segment_succeeded))
-            dropSourcePageCache(state.buf.get(), offset, size);
 
         chassert(
             offset + size <= info.read_until_position,
@@ -2097,15 +2049,6 @@ size_t CachedOnDiskReadBufferFromFile::readBigAt(
     }
 
     return read_bytes;
-}
-
-void CachedOnDiskReadBufferFromFile::prefetch(Priority priority)
-{
-    /// Advise on the buffer that will serve the next bytes: the cache segment file on a hit,
-    /// the source file on a miss. Before the first read after a seek there is no such buffer
-    /// yet, and the upcoming synchronous read faults the bytes in anyway.
-    if (state && state->buf)
-        state->buf->prefetch(priority);
 }
 
 off_t CachedOnDiskReadBufferFromFile::seek(off_t offset, int whence)

@@ -8,8 +8,6 @@
 #include <Interpreters/FileCache/FileCache_fwd.h>
 #include <Poco/Util/AbstractConfiguration.h>
 
-#include <sys/stat.h>
-
 
 namespace DB
 {
@@ -23,8 +21,7 @@ public:
     friend class DiskLocalReservation;
 
     DiskLocal(const String & name_, const String & path_, UInt64 keep_free_space_bytes_,
-              const Poco::Util::AbstractConfiguration & config, const String & config_prefix,
-              FileCachePtr filesystem_cache_ = nullptr);
+              const Poco::Util::AbstractConfiguration & config, const String & config_prefix);
 
     DiskLocal(
         const String & name_,
@@ -172,11 +169,8 @@ protected:
 private:
     bool tryReserve(UInt64 bytes, const std::optional<ReservationConstraints> & constraints, UInt64 & unreserved_space);
 
-    /// The cache is keyed by the inode, so every in-place mutation or removal of a file
-    /// invalidates the entry of its inode.
+    /// The cache is keyed by the inode, so every in-place mutation or removal of a file evicts its entry.
     void invalidateCacheEntry(const String & path) const;
-    void invalidateCacheEntry(const struct stat & file_stat) const;
-    void invalidateCacheEntryBeforeUnlink(const String & path) const;
     void invalidateCacheTree(const String & path) const;
 
     /// Setup disk for healthy check.

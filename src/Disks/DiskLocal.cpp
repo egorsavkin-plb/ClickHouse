@@ -15,6 +15,7 @@
 #include <Disks/loadLocalDiskConfig.h>
 #include <Disks/TemporaryFileOnDisk.h>
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <memory>
@@ -34,16 +35,12 @@
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 #include <Disks/IO/CachedOnDiskWriteBufferFromFile.h>
-#include <IO/SwapHelper.h>
-#include <IO/WriteBufferFromFileDecorator.h>
 #include <Interpreters/FileCache/FileCache.h>
 #include <Interpreters/FileCache/FileCacheFactory.h>
-#include <Interpreters/FileCache/FileCacheKey.h>
 #include <Interpreters/FileCache/FileCacheSettings.h>
 #include <Core/ServerSettings.h>
 #include <Common/CurrentThread.h>
 #include <Common/ThreadStatus.h>
-#include <base/scope_guard.h>
 
 #include <fmt/format.h>
 
@@ -97,101 +94,11 @@ FileCacheKey makeLocalFileCacheKey(const struct stat & file_stat)
         static_cast<UInt64>(file_stat.st_ino)));
 }
 
-/// Frozen clones created by `ALTER TABLE ... FREEZE` live under a `shadow` directory
-/// component (see `FreezeMetaData` / `MergeTreeData::freezePartitionsByMatcher`).
+/// Frozen clones created by `ALTER TABLE ... FREEZE` live under a `shadow` directory component.
 bool isFrozenClonePath(const String & path)
 {
-    for (const auto & component : fs::path(path))
-    {
-        if (component.string() == "shadow")
-            return true;
-    }
-    return false;
+    return std::ranges::any_of(fs::path(path), [](const auto & component) { return component == "shadow"; });
 }
-
-/// Invalidates the cache entry of a file once its write is finalized or cancelled, so that
-/// bytes cached by a concurrent read during the write cannot outlive it.
-class CacheInvalidatingWriteBuffer final : public WriteBufferFromFileDecorator
-{
-public:
-    CacheInvalidatingWriteBuffer(std::unique_ptr<WriteBufferFromFileBase> impl_, std::function<void()> invalidate_)
-        : WriteBufferFromFileDecorator(std::move(impl_))
-        , invalidate(std::move(invalidate_))
-    {
-    }
-
-protected:
-    void finalizeImpl() override
-    {
-        WriteBufferFromFileDecorator::finalizeImpl();
-        invalidate();
-    }
-
-    void cancelImpl() noexcept override
-    {
-        WriteBufferFromFileDecorator::cancelImpl();
-        try
-        {
-            invalidate();
-        }
-        catch (...)
-        {
-        }
-    }
-
-private:
-    std::function<void()> invalidate;
-};
-
-/// Write-through variant: the cache is populated by `CachedOnDiskWriteBufferFromFile`, which
-/// only writes to the cache inside `next()`, so the pending tail is flushed before `sync` and
-/// `preFinalize`. On cancel the cache entry of the inode is removed.
-class WriteThroughCacheCleanupBuffer final : public WriteBufferFromFileDecorator
-{
-public:
-    WriteThroughCacheCleanupBuffer(
-        std::unique_ptr<WriteBufferFromFileBase> impl_,
-        FileCachePtr cache_,
-        FileCacheKey key_,
-        FileCache::UserID user_id_)
-        : WriteBufferFromFileDecorator(std::move(impl_))
-        , cache(std::move(cache_))
-        , key(key_)
-        , user_id(std::move(user_id_))
-    {
-    }
-
-    void preFinalize() override
-    {
-        next();
-        WriteBufferFromFileDecorator::preFinalize();
-    }
-
-    void sync() override
-    {
-        next();
-        SwapHelper swap(*this, *impl);
-        impl->sync();
-    }
-
-protected:
-    void cancelImpl() noexcept override
-    {
-        WriteBufferFromFileDecorator::cancelImpl();
-        try
-        {
-            cache->removeKeyIfExists(key, user_id);
-        }
-        catch (...)
-        {
-        }
-    }
-
-private:
-    FileCachePtr cache;
-    FileCacheKey key;
-    FileCache::UserID user_id;
-};
 
 bool errnoIndicatesReadOnlyDisk(int err)
 {
@@ -516,65 +423,29 @@ bool DiskLocal::renameExchangeIfSupported(const std::string & old_path, const st
     return DB::renameExchangeIfSupported(fs::path(disk_path) / old_path, fs::path(disk_path) / new_path);
 }
 
-void DiskLocal::invalidateCacheEntry(const struct stat & file_stat) const
-{
-    if (!filesystem_cache || !filesystem_cache->isInitialized() || !S_ISREG(file_stat.st_mode))
-        return;
-    filesystem_cache->removeKeyIfExists(makeLocalFileCacheKey(file_stat), FileCache::getCommonOrigin().user_id);
-}
-
 void DiskLocal::invalidateCacheEntry(const String & path) const
 {
-    if (!filesystem_cache)
+    if (!filesystem_cache || !filesystem_cache->isInitialized())
         return;
     struct stat file_stat{};
-    if (0 == ::stat((fs::path(disk_path) / path).c_str(), &file_stat))
-        invalidateCacheEntry(file_stat);
-}
+    if (0 != ::stat((fs::path(disk_path) / path).c_str(), &file_stat) || !S_ISREG(file_stat.st_mode))
+        return;
 
-void DiskLocal::invalidateCacheEntryBeforeUnlink(const String & path) const
-{
-    if (!filesystem_cache)
-        return;
-    struct stat file_stat{};
-    if (0 != ::stat((fs::path(disk_path) / path).c_str(), &file_stat))
-        return;
-    /// A frozen clone under `shadow/` shares its inode with the live part. Removing the clone
-    /// keeps the live part's content and identity, so its entry must survive: `UNFREEZE` removes
-    /// these hard links. Any other removal evicts, even with `st_nlink > 1`, because another link
-    /// (e.g. a backup copy deleted outside the server) may outlive this one without this disk
-    /// observing its unlink.
+    /// A frozen clone is a hard link to the live part: removing it (`UNFREEZE`) keeps the content and identity of the live
+    /// file, so its entry must survive. Any other removal evicts even if `st_nlink > 1`: another link (e.g. a backup copy
+    /// deleted outside the server) may outlive this one without this disk observing its unlink.
     if (file_stat.st_nlink > 1 && isFrozenClonePath(path))
         return;
-    invalidateCacheEntry(file_stat);
+
+    filesystem_cache->removeKeyIfExists(makeLocalFileCacheKey(file_stat), FileCache::getCommonOrigin().user_id);
 }
 
 void DiskLocal::invalidateCacheTree(const String & path) const
 {
-    if (!filesystem_cache)
-        return;
-    auto full_path = fs::path(disk_path) / path;
-    struct stat file_stat{};
-    if (0 != ::stat(full_path.c_str(), &file_stat))
-        return;
-    if (S_ISREG(file_stat.st_mode))
-    {
-        invalidateCacheEntryBeforeUnlink(path);
-        return;
-    }
-    if (!S_ISDIR(file_stat.st_mode))
-        return;
-    const bool frozen_clone = isFrozenClonePath(path);
+    invalidateCacheEntry(path);
     std::error_code ec;
-    for (const auto & entry : fs::recursive_directory_iterator(full_path, ec))
-    {
-        struct stat entry_stat{};
-        if (0 != ::stat(entry.path().c_str(), &entry_stat))
-            continue;
-        if (frozen_clone && S_ISREG(entry_stat.st_mode) && entry_stat.st_nlink > 1)
-            continue;
-        invalidateCacheEntry(entry_stat);
-    }
+    for (const auto & entry : fs::recursive_directory_iterator(fs::path(disk_path) / path, ec))
+        invalidateCacheEntry(entry.path().lexically_relative(disk_path));
 }
 
 void DiskLocal::prepareRead(
@@ -596,52 +467,29 @@ void DiskLocal::prepareRead(
 
     StoredObject obj(full_path.string(), full_path.string(), file_size);
 
-    /// Filesystem cache (on a second, faster disk), for regular non-empty files.
-    bool use_filesystem_cache = filesystem_cache && filesystem_cache->isInitialized()
-        && settings.enable_filesystem_cache
-        && is_regular_file && file_stat.st_size > 0;
-
-    if (use_filesystem_cache)
+    if (filesystem_cache && filesystem_cache->isInitialized() && settings.enable_filesystem_cache && is_regular_file && file_size > 0)
     {
-        /// The cached reader drives its impl via `seek`/`set`, which the async and
-        /// mmap local readers do not support, and O_DIRECT alignment is not
-        /// guaranteed for it. Force the synchronous reader underneath the cache,
-        /// the same way `LocalObjectStorage::patchSettings` does for the
-        /// object-storage local backend. Without this the cache would never
-        /// engage, because the default local read method is `pread_threadpool`.
+        /// The cached reader drives its source via `seek`/`set`, which the async and mmap readers do not support.
         auto cached_settings = settings;
         cached_settings.local_fs_settings.method = LocalFSReadMethod::pread;
         cached_settings.local_fs_settings.direct_io_threshold = 0;
-
-        /// Do not finish abandoned segments from a detached background thread.
-        /// Continuation reuses the previous downloader's reader, which for a
-        /// local disk is a stateful `pread` reader whose buffered position is
-        /// only `chassert`ed to match the segment write offset; a mismatch
-        /// splices bytes from a wrong file offset into the segment. A local
-        /// source is cheap to re-read, so let the next reader complete the
-        /// segment synchronously (and verify it via checksums as it goes).
         cached_settings.filesystem_cache_settings.allow_background_download = false;
         cached_settings.filesystem_cache_settings.allow_background_download_during_fetch = false;
 
-        pipeline.setLocalFileSource(
-            full_path.string(),
+        pipeline.setSource(
+            [file_path = full_path.string(), read_hint](const StoredObject & object, const ReadSettings & read_settings, bool, bool)
+            {
+                return createReadBufferFromFileBase(file_path, read_settings, read_hint.value_or(0), object.bytes_size);
+            },
             StoredObjects{obj},
-            cached_settings,
-            read_hint);
-
-        std::shared_ptr<FilesystemCacheLog> cache_log;
-        if (auto global_context = Context::getGlobalContextInstance())
-            cache_log = global_context->getFilesystemCacheLog();
+            cached_settings);
 
         pipeline.needFilesystemCache(
             filesystem_cache,
             makeLocalFileCacheKey(file_stat),
             filesystem_cache->getCommonOriginWithSegmentKeyType(full_path.string()),
             cached_settings.filesystem_cache_settings,
-            cache_log);
-
-        /// The filesystem cache replaces the RAM page cache for this disk:
-        /// stacking both would keep the same bytes in RAM and on the cache disk.
+            Context::getGlobalContextInstance()->getFilesystemCacheLog());
         return;
     }
 
@@ -699,7 +547,6 @@ void DiskLocal::prepareRead(
 std::unique_ptr<WriteBufferFromFileBase>
 DiskLocal::writeFile(const String & path, size_t buf_size, WriteMode mode, const WriteSettings & settings)
 {
-    /// Drop the pre-write entry before the file is opened (truncated/appended to).
     invalidateCacheEntry(path);
 
     auto full_path = fs::path(disk_path) / path;
@@ -715,50 +562,25 @@ DiskLocal::writeFile(const String & path, size_t buf_size, WriteMode mode, const
         settings.use_adaptive_write_buffer,
         settings.adaptive_write_buffer_initial_size);
 
-    if (!filesystem_cache)
+    if (mode != WriteMode::Rewrite || !filesystem_cache || !filesystem_cache->isInitialized()
+        || !FileCacheFactory::instance().getByName(filesystem_cache->getName())->getSettings()[FileCacheSetting::cache_on_write_operations]
+        || settings.is_initial_access_check || full_path.extension() == ".tmp")
         return buffer;
 
-    if (mode == WriteMode::Rewrite
-        && filesystem_cache->isInitialized()
-        && FileCacheFactory::instance().getByName(filesystem_cache->getName())->getSettings()[FileCacheSetting::cache_on_write_operations]
-        && !settings.is_initial_access_check
-        && full_path.extension() != ".tmp")
-    {
-        struct stat file_stat{};
-        if (0 == ::fstat(buffer->getFD(), &file_stat) && S_ISREG(file_stat.st_mode))
-        {
-            const auto key = makeLocalFileCacheKey(file_stat);
-            const auto origin = filesystem_cache->getCommonOriginWithSegmentKeyType(full_path.string());
-            /// Ensure the newly opened inode has no leftover segments from an earlier
-            /// incarnation before `CachedOnDiskWriteBufferFromFile` starts populating it.
-            filesystem_cache->removeKeyIfExists(key, origin.user_id);
+    struct stat file_stat{};
+    if (0 != ::fstat(buffer->getFD(), &file_stat))
+        ErrnoException::throwFromPath(ErrorCodes::CANNOT_STAT, full_path, "Cannot fstat {}", full_path);
 
-            std::shared_ptr<FilesystemCacheLog> cache_log;
-            if (auto global_context = Context::getGlobalContextInstance())
-                cache_log = global_context->getFilesystemCacheLog();
-
-            String query_id = CurrentThread::isInitialized() && CurrentThread::get().tryGetQueryContext()
-                ? std::string(CurrentThread::getQueryId())
-                : "";
-
-            auto cached_writer = std::make_unique<CachedOnDiskWriteBufferFromFile>(
-                std::move(buffer),
-                filesystem_cache,
-                full_path.string(),
-                key,
-                query_id,
-                settings,
-                origin,
-                cache_log,
-                /* is_distributed_cache */ false);
-
-            return std::make_unique<WriteThroughCacheCleanupBuffer>(
-                std::move(cached_writer), filesystem_cache, key, origin.user_id);
-        }
-    }
-
-    return std::make_unique<CacheInvalidatingWriteBuffer>(
-        std::move(buffer), [this, path]() { invalidateCacheEntry(path); });
+    return std::make_unique<CachedOnDiskWriteBufferFromFile>(
+        std::move(buffer),
+        filesystem_cache,
+        full_path.string(),
+        makeLocalFileCacheKey(file_stat),
+        CurrentThread::isInitialized() && CurrentThread::get().tryGetQueryContext() ? std::string(CurrentThread::getQueryId()) : "",
+        settings,
+        filesystem_cache->getCommonOriginWithSegmentKeyType(full_path.string()),
+        Context::getGlobalContextInstance()->getFilesystemCacheLog(),
+        /* is_distributed_cache */ false);
 }
 
 std::vector<String> DiskLocal::getBlobPath(const String & path) const
@@ -770,17 +592,14 @@ std::vector<String> DiskLocal::getBlobPath(const String & path) const
 void DiskLocal::writeFileUsingBlobWritingFunction(const String & path, WriteMode mode, WriteBlobFunction && write_blob_function)
 {
     invalidateCacheEntry(path);
-    SCOPE_EXIT(invalidateCacheEntry(path));
     auto fs_path = fs::path(disk_path) / path;
     std::move(write_blob_function)({fs_path}, mode, {});
 }
 
 void DiskLocal::removeFile(const String & path)
 {
-    /// Invalidate before unlink: after it, the inode number can be reused by a
-    /// recreated file whose entry could otherwise collide with this one. Only a
-    /// frozen clone under `shadow/` keeps its entry (see `invalidateCacheEntryBeforeUnlink`).
-    invalidateCacheEntryBeforeUnlink(path);
+    /// Before the unlink: afterwards the inode number can be reused by another file.
+    invalidateCacheEntry(path);
     auto fs_path = fs::path(disk_path) / path;
     if (0 != unlink(fs_path.c_str()))
         ErrnoException::throwFromPath(ErrorCodes::CANNOT_UNLINK, fs_path, "Cannot unlink file {}", fs_path);
@@ -788,7 +607,7 @@ void DiskLocal::removeFile(const String & path)
 
 void DiskLocal::removeFileIfExists(const String & path)
 {
-    invalidateCacheEntryBeforeUnlink(path);
+    invalidateCacheEntry(path);
     auto fs_path = fs::path(disk_path) / path;
     if (0 != unlink(fs_path.c_str()))
     {
@@ -916,10 +735,8 @@ void DiskLocal::copyDirectoryContent(
     /// If throttling was configured we cannot use copying directly.
     if (isSameDiskType(*this, *to_disk) && !read_settings.local_throttler && !write_settings.local_throttler)
     {
-        /// The fast path bypasses `writeFile` of the destination disk, so drop its
-        /// cached entries for the overwritten tree upfront.
-        if (auto * local_to_disk = static_cast<DiskLocal *>(to_disk.get()); local_to_disk->filesystem_cache)
-            local_to_disk->invalidateCacheTree(to_dir);
+        /// The fast path bypasses `writeFile` of the destination disk.
+        static_cast<DiskLocal &>(*to_disk).invalidateCacheTree(to_dir);
         fs::copy(fs::path(disk_path) / from_dir, fs::path(to_disk->getPath()) / to_dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing); /// Use more optimal way.
     }
     else
@@ -933,9 +750,7 @@ const String & DiskLocal::getCacheName() const
 
 NameSet DiskLocal::getCacheLayersNames() const
 {
-    if (filesystem_cache)
-        return {filesystem_cache->getName()};
-    return {};
+    return {getCacheName()};
 }
 
 SyncGuardPtr DiskLocal::getDirectorySyncGuard(const String & path) const
@@ -946,13 +761,6 @@ SyncGuardPtr DiskLocal::getDirectorySyncGuard(const String & path) const
 
 void DiskLocal::applyNewSettings(const Poco::Util::AbstractConfiguration & config, ContextPtr context, const String & config_prefix, const DisksMap & disk_map)
 {
-    /// Adding or removing the cache changes the disk's read path and cannot be
-    /// applied without recreating the disk; cache setting changes on an existing
-    /// cache are applied by `FileCacheFactory::updateSettingsFromConfig`.
-    if (config.has(config_prefix + ".filesystem_cache") != (filesystem_cache != nullptr))
-        throw Exception(ErrorCodes::BAD_ARGUMENTS,
-            "Filesystem cache of disk {} cannot be added or removed without recreating the disk", name);
-
     String new_disk_path;
     UInt64 new_keep_free_space_bytes = 0;
 
@@ -968,24 +776,22 @@ void DiskLocal::applyNewSettings(const Poco::Util::AbstractConfiguration & confi
 }
 
 DiskLocal::DiskLocal(const String & name_, const String & path_, UInt64 keep_free_space_bytes_,
-                     const Poco::Util::AbstractConfiguration & config, const String & config_prefix,
-                     FileCachePtr filesystem_cache_)
+                     const Poco::Util::AbstractConfiguration & config, const String & config_prefix)
     : IDisk(name_, config, config_prefix)
     , disk_path(path_)
-    , filesystem_cache(std::move(filesystem_cache_))
     , keep_free_space_bytes(keep_free_space_bytes_)
     , logger(getLogger("DiskLocal"))
     , data_source_description(getLocalDataSourceDescription(disk_path))
 {
-    data_source_description.is_cached = filesystem_cache != nullptr;
 }
 
 DiskLocal::DiskLocal(
     const String & name_, const String & path_, UInt64 keep_free_space_bytes_, ContextPtr context,
     const Poco::Util::AbstractConfiguration & config, const String & config_prefix,
     FileCachePtr filesystem_cache_)
-    : DiskLocal(name_, path_, keep_free_space_bytes_, config, config_prefix, std::move(filesystem_cache_))
+    : DiskLocal(name_, path_, keep_free_space_bytes_, config, config_prefix)
 {
+    filesystem_cache = std::move(filesystem_cache_);
     auto local_disk_check_period_ms = config.getUInt("local_disk_check_period_ms", 0);
     if (local_disk_check_period_ms > 0)
         disk_checker.emplace(this, context, local_disk_check_period_ms);
@@ -1142,11 +948,8 @@ void registerDiskLocal(DiskFactory & factory, bool global_skip_access_check)
             if (path == disk_ptr->getPath())
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "Disk {} and disk {} cannot have the same path ({})", name, disk_name, path);
 
-        /// Optional filesystem cache on a second (faster) disk, configured as a
-        /// nested section of the disk itself:
+        /// Optional filesystem cache on a second (faster) disk, a nested section of the disk:
         /// <filesystem_cache><path>/nvme/cache/</path><max_size>...</max_size></filesystem_cache>
-        /// Only for disks from server configuration: a cache created from a query
-        /// would silently outlive the table definition that created it.
         FileCachePtr filesystem_cache;
         const String filesystem_cache_prefix = config_prefix + ".filesystem_cache";
         if (config.has(filesystem_cache_prefix))
@@ -1155,19 +958,14 @@ void registerDiskLocal(DiskFactory & factory, bool global_skip_access_check)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS,
                     "Filesystem cache for disk {} of type `local` can be configured only in server configuration", name);
 
-            /// The prefix comes from the server settings, not from `Context::setFilesystemCachesPath`:
-            /// the disk map can be built before that setter runs, and a prefix that differs between
-            /// the two builds would make `FileCacheFactory::getOrCreate` reject the second one.
-            /// The fallback is the same as in `Server.cpp`.
+            /// Not `getPathPrefixForRelativeCachePath`: the disk map is built before `Context::setFilesystemCachesPath`
+            /// runs, and a different prefix in the two builds makes `FileCacheFactory::getOrCreate` reject the second one.
             String cache_path_prefix = context->getServerSettings()[ServerSetting::filesystem_caches_path].value;
             if (cache_path_prefix.empty())
                 cache_path_prefix = fs::path(context->getPath()) / "caches";
-            else if (!fs::path(cache_path_prefix).is_absolute())
-                throw Exception(ErrorCodes::BAD_ARGUMENTS, "filesystem_caches_path must be absolute: {}", cache_path_prefix);
 
             FileCacheSettings file_cache_settings;
-            file_cache_settings.loadFromConfig(
-                config, filesystem_cache_prefix, cache_path_prefix, /* default_cache_path */ "");
+            file_cache_settings.loadFromConfig(config, filesystem_cache_prefix, cache_path_prefix, /* default_cache_path */ "");
 
             const String cache_path = file_cache_settings[FileCacheSetting::path].value;
             if (pathStartsWith(cache_path, path) || pathStartsWith(path, cache_path))

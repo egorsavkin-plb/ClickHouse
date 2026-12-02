@@ -7,8 +7,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/cache.lib
 
 CACHE_NAME='local_disk_cached'
-READ_CACHED="enable_filesystem_cache = 1"
-READ_UNCACHED="enable_filesystem_cache = 0"
+READ_CACHED="enable_filesystem_cache = 1, read_from_filesystem_cache_if_exists_otherwise_bypass_cache = 0, use_statistics_for_min_max_aggregation = 0, use_statistics_for_sum_avg_aggregation = 0, use_columns_cache = 0, use_uncompressed_cache = 0"
+READ_UNCACHED="enable_filesystem_cache = 0, use_statistics_for_min_max_aggregation = 0, use_statistics_for_sum_avg_aggregation = 0, use_columns_cache = 0, use_uncompressed_cache = 0"
 
 # Regression coverage for checksum-mismatch errors (`CachedOnDiskReadBufferFromFile`)
 # seen when a local disk uses the filesystem cache under concurrent, overlapping

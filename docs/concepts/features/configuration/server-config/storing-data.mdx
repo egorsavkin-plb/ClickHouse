@@ -865,7 +865,7 @@ A disk of type `local` can carry its own filesystem cache, configured as a neste
 
 The section accepts the same settings as a cache disk (see the table above); `path` and `max_size` (or `max_size_ratio_to_total_space`) are required, and the cache path must not lie inside the disk path or vice versa. The cache is named after the disk, so it appears under that name in `system.filesystem_cache` and can be dropped with `SYSTEM DROP FILESYSTEM CACHE`.
 
-The cache is read-through by default, and write-through when `<cache_on_write_operations>1</cache_on_write_operations>` is set in the `filesystem_cache` section. Cached entries are keyed by inode, and every overwrite, truncation or removal of a file evicts its entry, so a rewrite at the same path is never served stale. Losing the cache disk is safe: the cache simply starts empty. Per-query read behaviour is controlled by `enable_filesystem_cache`, as with cache disks. Background download is disabled for the cache of a local disk.
+The cache is write-through by default: files written by `INSERT`, merges, mutations and fetches are put into the cache as they are written. Set `<cache_on_write_operations>0</cache_on_write_operations>` in the `filesystem_cache` section to make it read-through only. Cached entries are keyed by inode, and every overwrite, truncation or removal of a file evicts its entry, so a rewrite at the same path is never served stale. Losing the cache disk is safe: the cache simply starts empty. Per-query read behaviour is controlled by `enable_filesystem_cache`, as with cache disks. Background download is disabled for the cache of a local disk.
 
 The cache cannot be defined for a disk created from SQL with `disk(type = local, ...)`.
 

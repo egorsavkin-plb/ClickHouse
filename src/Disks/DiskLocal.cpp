@@ -994,7 +994,10 @@ void registerDiskLocal(DiskFactory & factory, bool global_skip_access_check)
             if (cache_path_prefix.empty())
                 cache_path_prefix = fs::path(context->getPath()) / "caches";
 
+            /// Write-through by default: the cache is meant for a fast disk next to a slow one, and files written
+            /// by `INSERT`, merges and fetches are read soon after. A cache of a local disk can opt out explicitly.
             FileCacheSettings file_cache_settings;
+            file_cache_settings[FileCacheSetting::cache_on_write_operations] = true;
             file_cache_settings.loadFromConfig(config, filesystem_cache_prefix, cache_path_prefix, /* default_cache_path */ "");
 
             const String cache_path = file_cache_settings[FileCacheSetting::path].value;

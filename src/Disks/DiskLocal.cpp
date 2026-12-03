@@ -35,6 +35,8 @@
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 #include <Disks/IO/CachedOnDiskWriteBufferFromFile.h>
+#include <IO/ReadBufferFromFileDecorator.h>
+#include <IO/WriteBufferFromFileDecorator.h>
 #include <Interpreters/FileCache/FileCache.h>
 #include <Interpreters/FileCache/FileCacheFactory.h>
 #include <Interpreters/FileCache/FileCacheSettings.h>
@@ -99,6 +101,63 @@ bool isFrozenClonePath(const String & path)
 {
     return std::ranges::any_of(fs::path(path), [](const auto & component) { return component == "shadow"; });
 }
+
+/// The bytes of a file are duplicated into the filesystem cache, so the kernel page cache would keep them in RAM twice.
+/// Linux only, best-effort: only clean pages are dropped.
+void dropPageCache([[maybe_unused]] int fd)
+{
+#if defined(OS_LINUX)
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+}
+
+/// The source reader under the filesystem cache, created for a cache miss: drops the pages it has read.
+class DropPageCacheReadBuffer final : public ReadBufferFromFileDecorator
+{
+public:
+    DropPageCacheReadBuffer(std::unique_ptr<ReadBufferFromFileBase> impl_, int fd_)
+        : ReadBufferFromFileDecorator(std::move(impl_)), fd(fd_)
+    {
+    }
+
+    ~DropPageCacheReadBuffer() override { dropPageCache(fd); }
+
+    size_t getFileOffsetOfBufferEnd() const override { return impl->getFileOffsetOfBufferEnd(); }
+
+private:
+    const int fd;
+};
+
+/// A write-through file: drops its pages once it is finalized. Dirty pages cannot be dropped, so writeback is only started
+/// here (not waited for, as the writes do not wait for the disk either): the pages the kernel has already flushed go away now,
+/// the rest stay until it flushes them. After `sync` all of them are clean.
+class DropPageCacheWriteBuffer final : public WriteBufferFromFileDecorator
+{
+public:
+    DropPageCacheWriteBuffer(std::unique_ptr<WriteBufferFromFileBase> impl_, int fd_)
+        : WriteBufferFromFileDecorator(std::move(impl_)), fd(fd_)
+    {
+    }
+
+    void sync() override
+    {
+        WriteBufferFromFileDecorator::sync();
+        dropPageCache(fd);
+    }
+
+protected:
+    void finalizeImpl() override
+    {
+        WriteBufferFromFileDecorator::finalizeImpl();
+#if defined(OS_LINUX)
+        ::sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE);
+#endif
+        dropPageCache(fd);
+    }
+
+private:
+    const int fd;
+};
 
 bool errnoIndicatesReadOnlyDisk(int err)
 {
@@ -479,7 +538,9 @@ void DiskLocal::prepareRead(
         pipeline.setSource(
             [file_path = full_path.string(), read_hint](const StoredObject & object, const ReadSettings & read_settings, bool, bool)
             {
-                return createReadBufferFromFileBase(file_path, read_settings, read_hint.value_or(0), object.bytes_size);
+                auto buffer = createReadBufferFromFileBase(file_path, read_settings, read_hint.value_or(0), object.bytes_size);
+                const int fd = dynamic_cast<const ReadBufferFromFileDescriptor &>(*buffer).getFD();
+                return std::make_unique<DropPageCacheReadBuffer>(std::move(buffer), fd);
             },
             StoredObjects{obj},
             cached_settings);
@@ -567,11 +628,12 @@ DiskLocal::writeFile(const String & path, size_t buf_size, WriteMode mode, const
         || settings.is_initial_access_check || full_path.extension() == ".tmp")
         return buffer;
 
+    const int fd = buffer->getFD();
     struct stat file_stat{};
-    if (0 != ::fstat(buffer->getFD(), &file_stat))
+    if (0 != ::fstat(fd, &file_stat))
         ErrnoException::throwFromPath(ErrorCodes::CANNOT_STAT, full_path, "Cannot fstat {}", full_path);
 
-    return std::make_unique<CachedOnDiskWriteBufferFromFile>(
+    auto cached_buffer = std::make_unique<CachedOnDiskWriteBufferFromFile>(
         std::move(buffer),
         filesystem_cache,
         full_path.string(),
@@ -581,6 +643,8 @@ DiskLocal::writeFile(const String & path, size_t buf_size, WriteMode mode, const
         filesystem_cache->getCommonOriginWithSegmentKeyType(full_path.string()),
         Context::getGlobalContextInstance()->getFilesystemCacheLog(),
         /* is_distributed_cache */ false);
+
+    return std::make_unique<DropPageCacheWriteBuffer>(std::move(cached_buffer), fd);
 }
 
 std::vector<String> DiskLocal::getBlobPath(const String & path) const

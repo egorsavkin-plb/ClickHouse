@@ -11,6 +11,7 @@
 #include <Common/atomicRename.h>
 #include <Common/formatReadable.h>
 #include <Disks/IO/createReadBufferFromFileBase.h>
+#include <IO/ReadBufferFromFileDescriptor.h>
 #include <IO/ReadPipeline.h>
 #include <Disks/loadLocalDiskConfig.h>
 #include <Disks/TemporaryFileOnDisk.h>
@@ -35,7 +36,6 @@
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 #include <Disks/IO/CachedOnDiskWriteBufferFromFile.h>
-#include <IO/ReadBufferFromFileDecorator.h>
 #include <Interpreters/FileCache/FileCache.h>
 #include <Interpreters/FileCache/FileCacheFactory.h>
 #include <Interpreters/FileCache/FileCacheSettings.h>
@@ -101,32 +101,6 @@ bool isFrozenClonePath(const String & path)
     return std::ranges::any_of(fs::path(path), [](const auto & component) { return component == "shadow"; });
 }
 
-/// The bytes of a file are duplicated into the filesystem cache, so the kernel page cache would keep them in RAM twice.
-/// Linux only, best-effort. Only reads are handled: pages of a file written through the cache are dirty when the write
-/// ends and cannot be dropped then.
-void dropPageCache([[maybe_unused]] int fd)
-{
-#if defined(OS_LINUX)
-    ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-#endif
-}
-
-/// The source reader under the filesystem cache, created for a cache miss: drops the pages it has read.
-class DropPageCacheReadBuffer final : public ReadBufferFromFileDecorator
-{
-public:
-    DropPageCacheReadBuffer(std::unique_ptr<ReadBufferFromFileBase> impl_, int fd_)
-        : ReadBufferFromFileDecorator(std::move(impl_)), fd(fd_)
-    {
-    }
-
-    ~DropPageCacheReadBuffer() override { dropPageCache(fd); }
-
-    size_t getFileOffsetOfBufferEnd() const override { return impl->getFileOffsetOfBufferEnd(); }
-
-private:
-    const int fd;
-};
 
 bool errnoIndicatesReadOnlyDisk(int err)
 {
@@ -470,6 +444,9 @@ void DiskLocal::invalidateCacheEntry(const String & path) const
 
 void DiskLocal::invalidateCacheTree(const String & path) const
 {
+    if (!filesystem_cache || !filesystem_cache->isInitialized())
+        return;
+
     invalidateCacheEntry(path);
     std::error_code ec;
     for (const auto & entry : fs::recursive_directory_iterator(fs::path(disk_path) / path, ec))
@@ -505,11 +482,19 @@ void DiskLocal::prepareRead(
         cached_settings.filesystem_cache_settings.allow_background_download_during_fetch = false;
 
         pipeline.setSource(
-            [file_path = full_path.string(), read_hint](const StoredObject & object, const ReadSettings & read_settings, bool, bool)
+            [file_path = full_path.string(), read_hint, file_stat](const StoredObject & object, const ReadSettings & read_settings, bool, bool)
             {
                 auto buffer = createReadBufferFromFileBase(file_path, read_settings, read_hint.value_or(0), object.bytes_size);
-                const int fd = dynamic_cast<const ReadBufferFromFileDescriptor &>(*buffer).getFD();
-                return std::make_unique<DropPageCacheReadBuffer>(std::move(buffer), fd);
+
+                /// The cache key was derived from `file_stat`; make sure the path was not replaced in between.
+                const auto & fd_buffer = dynamic_cast<const ReadBufferFromFileDescriptor &>(*buffer);
+                struct stat opened_stat{};
+                if (0 != ::fstat(fd_buffer.getFD(), &opened_stat))
+                    ErrnoException::throwFromPath(ErrorCodes::CANNOT_STAT, file_path, "Cannot fstat {}", file_path);
+                if (opened_stat.st_dev != file_stat.st_dev || opened_stat.st_ino != file_stat.st_ino)
+                    throw Exception(ErrorCodes::CANNOT_STAT, "File {} was replaced while being read", file_path);
+
+                return buffer;
             },
             StoredObjects{obj},
             cached_settings);
@@ -593,7 +578,7 @@ DiskLocal::writeFile(const String & path, size_t buf_size, WriteMode mode, const
         settings.adaptive_write_buffer_initial_size);
 
     if (mode != WriteMode::Rewrite || !filesystem_cache || !filesystem_cache->isInitialized()
-        || !FileCacheFactory::instance().getByName(filesystem_cache->getName())->getSettings()[FileCacheSetting::cache_on_write_operations]
+        || !cache_on_write_operations || !settings.enable_filesystem_cache_on_write_operations
         || settings.is_initial_access_check || full_path.extension() == ".tmp")
         return buffer;
 
@@ -765,8 +750,16 @@ void DiskLocal::copyDirectoryContent(
     /// If throttling was configured we cannot use copying directly.
     if (isSameDiskType(*this, *to_disk) && !read_settings.local_throttler && !write_settings.local_throttler)
     {
-        /// The fast path bypasses `writeFile` of the destination disk.
-        static_cast<DiskLocal &>(*to_disk).invalidateCacheTree(to_dir);
+        /// The fast path bypasses `writeFile` of the destination disk, so evict only the destination files that will be overwritten.
+        auto & dst_disk = static_cast<DiskLocal &>(*to_disk);
+        if (dst_disk.filesystem_cache && dst_disk.filesystem_cache->isInitialized())
+        {
+            const fs::path src_root = fs::path(disk_path) / from_dir;
+            std::error_code ec;
+            for (const auto & entry : fs::recursive_directory_iterator(src_root, ec))
+                if (entry.is_regular_file())
+                    dst_disk.invalidateCacheEntry(fs::path(to_dir) / entry.path().lexically_relative(src_root));
+        }
         fs::copy(fs::path(disk_path) / from_dir, fs::path(to_disk->getPath()) / to_dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing); /// Use more optimal way.
     }
     else
@@ -775,12 +768,14 @@ void DiskLocal::copyDirectoryContent(
 
 const String & DiskLocal::getCacheName() const
 {
+    if (!filesystem_cache)
+        return IDisk::getCacheName();
     return filesystem_cache->getName();
 }
 
 NameSet DiskLocal::getCacheLayersNames() const
 {
-    return {getCacheName()};
+    return {};
 }
 
 SyncGuardPtr DiskLocal::getDirectorySyncGuard(const String & path) const
@@ -822,6 +817,10 @@ DiskLocal::DiskLocal(
     : DiskLocal(name_, path_, keep_free_space_bytes_, config, config_prefix)
 {
     filesystem_cache = std::move(filesystem_cache_);
+    if (filesystem_cache)
+    {
+        cache_on_write_operations = FileCacheFactory::instance().getByName(filesystem_cache->getName())->getSettings()[FileCacheSetting::cache_on_write_operations];
+    }
     auto local_disk_check_period_ms = config.getUInt("local_disk_check_period_ms", 0);
     if (local_disk_check_period_ms > 0)
         disk_checker.emplace(this, context, local_disk_check_period_ms);

@@ -140,6 +140,8 @@ public:
 
     bool supportsCache() const override { return filesystem_cache != nullptr; }
 
+    void removeFromCacheIfExists(const String & path) const override { invalidateCacheEntry(path); }
+
     const String & getCacheName() const override;
 
     NameSet getCacheLayersNames() const override;
@@ -179,6 +181,7 @@ private:
 
     const String disk_path;
     FileCachePtr filesystem_cache;
+    bool cache_on_write_operations = false;
     std::atomic<UInt64> keep_free_space_bytes;
     LoggerPtr logger;
     DataSourceDescription data_source_description;

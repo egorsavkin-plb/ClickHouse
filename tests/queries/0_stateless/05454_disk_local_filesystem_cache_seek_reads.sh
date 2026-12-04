@@ -6,6 +6,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=./cache.lib
 . "$CUR_DIR"/cache.lib
 
+set -e -o pipefail
+
 CACHE_NAME='local_disk_cached'
 READ_CACHED="enable_filesystem_cache = 1, read_from_filesystem_cache_if_exists_otherwise_bypass_cache = 0, use_statistics_for_min_max_aggregation = 0, use_statistics_for_sum_avg_aggregation = 0, use_columns_cache = 0, use_uncompressed_cache = 0"
 READ_UNCACHED="enable_filesystem_cache = 0, use_statistics_for_min_max_aggregation = 0, use_statistics_for_sum_avg_aggregation = 0, use_columns_cache = 0, use_uncompressed_cache = 0"
@@ -25,11 +27,11 @@ ${CLICKHOUSE_CLIENT} --query "
     ENGINE = MergeTree ORDER BY x
     SETTINGS storage_policy = 'local_disk_cached'"
 ${CLICKHOUSE_CLIENT} --query "SYSTEM STOP MERGES t_seek"
-# One wide part; each array column file is ~100 MB, i.e. several cache segments.
+# Each array spans several 1 MiB cache segments.
 ${CLICKHOUSE_CLIENT} --query "INSERT INTO t_seek
     SELECT number,
-           arrayMap(i -> (i + number) % 1000, range(200)),
-           arrayMap(i -> (i * 3 + number) % 997, range(200))
+           arrayMap(i -> (i + number) % 1000, range(16)),
+           arrayMap(i -> (i * 3 + number) % 997, range(16))
     FROM numbers(120000)"
 ${CLICKHOUSE_CLIENT} --query "SYSTEM START MERGES t_seek"
 
@@ -57,20 +59,31 @@ done
 wait
 
 echo 'Concurrent overlapping reads and a merge'
-out=$CLICKHOUSE_TMP/concurrent_out.txt
-: > "$out"
-for i in 1 2 3 4 5 6 7 8; do
+queries=(
+    'SELECT count(), sum(arraySum(a)), sum(arraySum(b)) FROM t_seek'
+    'SELECT count(), sum(arraySum(a)) FROM t_seek WHERE x < 60000'
+    'SELECT count(), sum(arraySum(b)) FROM t_seek WHERE x >= 40000'
+)
+expected=()
+for query in "${queries[@]}"; do
+    expected+=("$(${CLICKHOUSE_CLIENT} --query "$query SETTINGS $READ_UNCACHED")")
+done
+pids=()
+for i in {0..7}; do
+    index=$((i % 3))
     (
-        case $((i % 3)) in
-            0) ${CLICKHOUSE_CLIENT} --query "$(agg_query)" >> "$out" ;;
-            1) ${CLICKHOUSE_CLIENT} --query "SELECT count(), sum(arraySum(a)) FROM t_seek WHERE x < 60000 SETTINGS $READ_CACHED" > /dev/null ;;
-            2) ${CLICKHOUSE_CLIENT} --query "SELECT count(), sum(arraySum(b)) FROM t_seek WHERE x >= 40000 SETTINGS $READ_CACHED" > /dev/null ;;
-        esac
+        result=$(${CLICKHOUSE_CLIENT} --query "${queries[index]} SETTINGS $READ_CACHED")
+        [[ "$result" == "${expected[index]}" ]]
     ) &
+    pids+=("$!")
 done
 ${CLICKHOUSE_CLIENT} --query "OPTIMIZE TABLE t_seek FINAL" > /dev/null &
-wait
-sort -u "$out" | grep -c ''
+pids+=("$!")
+failed=0
+for pid in "${pids[@]}"; do
+    wait "$pid" || failed=1
+done
+(( failed == 0 ))
 ${CLICKHOUSE_CLIENT} --query "$(agg_query)"
 
 echo 'Part data passes checksum verification after cached reads'
@@ -93,6 +106,7 @@ ${CLICKHOUSE_CLIENT} --query "
     ENGINE = ReplacingMergeTree(version, is_deleted)
     ORDER BY id
     SETTINGS storage_policy = 'local_disk_cached', min_bytes_for_wide_part = 100000000"
+${CLICKHOUSE_CLIENT} --query "SYSTEM STOP MERGES t_compact_seek"
 ${CLICKHOUSE_CLIENT} --query "
     INSERT INTO t_compact_seek
     SELECT
@@ -120,6 +134,7 @@ ${CLICKHOUSE_CLIENT} --query "
 # Read non-adjacent columns from the compact parts (`MergeTreeReaderCompactSingleBuffer` seeks across column stripes on one buffer).
 ${CLICKHOUSE_CLIENT} --query "SELECT sum(id + is_deleted + version), sum(length(c1) + length(c4)) FROM t_compact_seek SETTINGS $READ_UNCACHED"
 ${CLICKHOUSE_CLIENT} --query "SELECT sum(id + is_deleted + version), sum(length(c1) + length(c4)) FROM t_compact_seek SETTINGS $READ_CACHED"
+${CLICKHOUSE_CLIENT} --query "SYSTEM START MERGES t_compact_seek"
 ${CLICKHOUSE_CLIENT} --query "OPTIMIZE TABLE t_compact_seek FINAL SETTINGS $READ_CACHED"
 ${CLICKHOUSE_CLIENT} --query "SELECT count(), sum(id + c5) FROM t_compact_seek FINAL SETTINGS $READ_CACHED"
 

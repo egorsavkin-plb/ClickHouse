@@ -21,6 +21,7 @@
 #include <atomic>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <system_error>
 #include <fcntl.h>
 #include <unistd.h>
@@ -110,11 +111,20 @@ bool errnoIndicatesReadOnlyDisk(int err)
 
 /// The source reader under the filesystem cache. The bytes it reads are copied into the cache file, so drop them from
 /// the kernel page cache right after each read to avoid keeping the same data in RAM twice. Only the range that was
-/// just read is dropped; the pages are clean, so this is cheap and best-effort.
+/// just read is dropped; the pages are clean, so this is cheap and best-effort. The destructor also drops the pages from the first read to the end of the file.
 class DropReadPagesReadBuffer final : public ReadBufferFromFilePReadWithDescriptorsCache
 {
 public:
     using ReadBufferFromFilePReadWithDescriptorsCache::ReadBufferFromFilePReadWithDescriptorsCache;
+
+#if defined(OS_LINUX)
+    /// Also drop the pages the kernel has read ahead past the last read.
+    ~DropReadPagesReadBuffer() override
+    {
+        if (first_read_offset)
+            ::posix_fadvise(getFD(), static_cast<off_t>(*first_read_offset), 0, POSIX_FADV_DONTNEED);
+    }
+#endif
 
 protected:
     bool nextImpl() override
@@ -123,10 +133,16 @@ protected:
             return false;
 #if defined(OS_LINUX)
         const size_t size = working_buffer.size();
-        ::posix_fadvise(getFD(), static_cast<off_t>(file_offset_of_buffer_end - size), static_cast<off_t>(size), POSIX_FADV_DONTNEED);
+        const size_t offset = file_offset_of_buffer_end - size;
+        if (!first_read_offset)
+            first_read_offset = offset;
+        ::posix_fadvise(getFD(), static_cast<off_t>(offset), static_cast<off_t>(size), POSIX_FADV_DONTNEED);
 #endif
         return true;
     }
+
+private:
+    std::optional<size_t> first_read_offset;
 };
 
 UInt64 getTotalSpaceByName(const String & name, const String & disk_path, UInt64 keep_free_space_bytes)

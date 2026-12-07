@@ -11,6 +11,7 @@
 #include <Common/atomicRename.h>
 #include <Common/formatReadable.h>
 #include <Disks/IO/createReadBufferFromFileBase.h>
+#include <IO/ReadBufferFromFile.h>
 #include <IO/ReadBufferFromFileDescriptor.h>
 #include <IO/ReadPipeline.h>
 #include <Disks/loadLocalDiskConfig.h>
@@ -106,6 +107,27 @@ bool errnoIndicatesReadOnlyDisk(int err)
 {
     return err == EROFS || err == EACCES || err == EPERM || err == ENOSPC || err == EDQUOT;
 }
+
+/// The source reader under the filesystem cache. The bytes it reads are copied into the cache file, so drop them from
+/// the kernel page cache right after each read to avoid keeping the same data in RAM twice. Only the range that was
+/// just read is dropped; the pages are clean, so this is cheap and best-effort.
+class DropReadPagesReadBuffer final : public ReadBufferFromFilePReadWithDescriptorsCache
+{
+public:
+    using ReadBufferFromFilePReadWithDescriptorsCache::ReadBufferFromFilePReadWithDescriptorsCache;
+
+protected:
+    bool nextImpl() override
+    {
+        if (!ReadBufferFromFilePReadWithDescriptorsCache::nextImpl())
+            return false;
+#if defined(OS_LINUX)
+        const size_t size = working_buffer.size();
+        ::posix_fadvise(getFD(), static_cast<off_t>(file_offset_of_buffer_end - size), static_cast<off_t>(size), POSIX_FADV_DONTNEED);
+#endif
+        return true;
+    }
+};
 
 UInt64 getTotalSpaceByName(const String & name, const String & disk_path, UInt64 keep_free_space_bytes)
 {
@@ -484,7 +506,22 @@ void DiskLocal::prepareRead(
         pipeline.setSource(
             [file_path = full_path.string(), read_hint, file_stat](const StoredObject & object, const ReadSettings & read_settings, bool, bool)
             {
-                auto buffer = createReadBufferFromFileBase(file_path, read_settings, read_hint.value_or(0), object.bytes_size);
+                /// Same buffer sizing as `createReadBufferFromFileBase` for the `pread` method without `O_DIRECT`.
+                const size_t hint = read_hint.value_or(0);
+                size_t buffer_size = read_settings.local_fs_settings.buffer_size;
+                if (hint > 0 && hint < buffer_size)
+                    buffer_size = hint;
+                if (object.bytes_size < buffer_size)
+                    buffer_size = object.bytes_size;
+
+                std::unique_ptr<ReadBufferFromFileBase> buffer = std::make_unique<DropReadPagesReadBuffer>(
+                    file_path,
+                    buffer_size,
+                    O_RDONLY | O_CLOEXEC,
+                    /*existing_memory=*/ nullptr,
+                    /*alignment=*/ 0,
+                    object.bytes_size,
+                    read_settings.local_throttler);
 
                 /// The cache key was derived from `file_stat`; make sure the path was not replaced in between.
                 const auto & fd_buffer = dynamic_cast<const ReadBufferFromFileDescriptor &>(*buffer);

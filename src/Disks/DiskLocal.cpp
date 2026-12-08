@@ -111,18 +111,19 @@ bool errnoIndicatesReadOnlyDisk(int err)
 
 /// The source reader under the filesystem cache. The bytes it reads are copied into the cache file, so drop them from
 /// the kernel page cache right after each read to avoid keeping the same data in RAM twice. Only the range that was
-/// just read is dropped; the pages are clean, so this is cheap and best-effort. The destructor also drops the pages from the first read to the end of the file.
+/// just read is dropped; the pages are clean, so this is cheap and best-effort. The destructor drops the whole range
+/// from the first read to the end of the last read again, as the per-read drops are best-effort.
 class DropReadPagesReadBuffer final : public ReadBufferFromFilePReadWithDescriptorsCache
 {
 public:
     using ReadBufferFromFilePReadWithDescriptorsCache::ReadBufferFromFilePReadWithDescriptorsCache;
 
 #if defined(OS_LINUX)
-    /// Also drop the pages the kernel has read ahead past the last read.
+    /// Do not drop past the last read: the next reader of this file may need the pages that the kernel has read ahead.
     ~DropReadPagesReadBuffer() override
     {
-        if (first_read_offset)
-            ::posix_fadvise(getFD(), static_cast<off_t>(*first_read_offset), 0, POSIX_FADV_DONTNEED);
+        if (first_read_offset && max_read_end > *first_read_offset)
+            ::posix_fadvise(getFD(), static_cast<off_t>(*first_read_offset), static_cast<off_t>(max_read_end - *first_read_offset), POSIX_FADV_DONTNEED);
     }
 #endif
 
@@ -134,6 +135,7 @@ protected:
 #if defined(OS_LINUX)
         const size_t size = working_buffer.size();
         const size_t offset = file_offset_of_buffer_end - size;
+        max_read_end = std::max(max_read_end, file_offset_of_buffer_end);
         if (!first_read_offset)
             first_read_offset = offset;
         ::posix_fadvise(getFD(), static_cast<off_t>(offset), static_cast<off_t>(size), POSIX_FADV_DONTNEED);
@@ -143,6 +145,7 @@ protected:
 
 private:
     std::optional<size_t> first_read_offset;
+    size_t max_read_end = 0;
 };
 
 UInt64 getTotalSpaceByName(const String & name, const String & disk_path, UInt64 keep_free_space_bytes)
